@@ -32,24 +32,30 @@
 
 以下数据实测于 **8× NVIDIA L40S**（PCIe Gen4 x16，双 4 卡 NUMA 岛，BF16 CUDA Graph 重放）。完整数据表与测试方法见 [docs/benchmarks/README.md](docs/benchmarks/README.md)。
 
-### 1. 多级 AllReduce 延迟曲线与 1D 下包络交叉点（8 KiB – 256 MiB）
+### 1. 多级 AllReduce 延迟曲线：1D 下包络 vs NCCL（8 KiB – 256 MiB）
 
-![Multi-Tier AllReduce Latency & 1D Envelope Crossover](docs/benchmarks/ar_crossover_tp4.svg)
+![Multi-Tier AllReduce Latency vs NCCL](docs/benchmarks/ar_crossover_tp4.svg)
 
-### 2. 大张量无损压缩 AllReduce vs 调优版 NCCL（256 MiB – 1 GiB）
+### 2. 小张量（Decode 阶段）AllReduce vs NCCL（8 KiB – 512 KiB）
+
+![Small-Payload AllReduce vs NCCL](docs/benchmarks/small_msg_vs_nccl.svg)
+
+### 3. 大张量无损压缩 AllReduce vs 调优版 NCCL（256 MiB – 1 GiB）
 
 ![Large-Tensor Lossless Codec vs Tuned NCCL](docs/benchmarks/lossless_vs_nccl.svg)
 
-### 核心收益汇总表（8× NVIDIA L40S，BF16 CUDA Graph）
+### 核心收益汇总表（8× NVIDIA L40S，BF16 CUDA Graph vs NCCL 2.32.3）
 
-| 负载区间 | 测试场景 | 基线 / 调优版 NCCL | `pcie-comm` 最优 | 性能收益 |
+| 负载区间 | 测试场景 | NCCL 2.32.3 | `pcie-comm` 最优 | 对比 NCCL 收益 |
 | --- | --- | ---: | ---: | ---: |
-| **极小 / 小包** | TP4 32 KiB AR | 20.6 µs *（静态阈值策略）* | **3.9 µs**（`v1 STAGED`） | **5.25× 提速** |
-| **极小 / 小包** | TP8 32 KiB AR | 43.3 µs *（静态阈值策略）* | **5.3 µs**（`v0 UNSTAGED`） | **8.21× 提速** |
-| **中大包** | TP4 64 MiB AR | 6.73 ms *（静态 SM Ring）* | **3.90 ms**（`v4 CE_RING`）/ **3.16 ms**（`v9 CODEC`） | **1.72× – 2.13×** |
-| **大张量 (256M–1G)** | TP2 1 GiB AR | 45.51 ms *（调优版 NCCL 2.32）* | **34.44 ms**（`Lossless Codec`） | **延迟 -24.3%（1.32×）** |
-| **大张量 (256M–1G)** | TP4 1 GiB AR | 67.60 ms *（调优版 NCCL 2.32）* | **50.93 ms**（`Lossless Codec`） | **延迟 -24.7%（1.33×）** |
-| **大张量 (256M–1G)** | TP8 1 GiB AR | 81.86 ms *（调优版 NCCL 2.32）* | **62.49 ms**（`Lossless Codec`） | **延迟 -23.7%（1.31×）** |
+| **小包（Decode）** | TP2 8 KiB / 128 KiB AR | 6.28 µs / 17.21 µs | **2.26 µs** / **7.30 µs** | **2.78× / 2.36× 提速** |
+| **小包（Decode）** | TP4 8 KiB / 128 KiB AR | 8.73 µs / 23.42 µs | **3.23 µs** / **10.22 µs** | **2.71× / 2.29× 提速** |
+| **小包（Decode）** | TP8 8 KiB / 128 KiB AR | 36.76 µs / 95.59 µs | **4.72 µs** / **12.38 µs** | **7.79× / 7.72× 提速** |
+| **小包（Decode）** | TP8 512 KiB / 1 MiB AR | 179.78 µs / 347.84 µs | **48.97 µs** / **120.37 µs** | **3.67× / 2.89× 提速** |
+| **中大包** | TP4 64 MiB AR | 4.55 ms | **3.16 ms**（`v9 CODEC`） | **1.44× 提速** |
+| **大张量 (256M–1G)** | TP2 1 GiB AR | 45.51 ms *（调优 CTA）* | **34.44 ms**（`Lossless Codec`） | **延迟 -24.3%（1.32×）** |
+| **大张量 (256M–1G)** | TP4 1 GiB AR | 67.60 ms *（调优 CTA）* | **50.93 ms**（`Lossless Codec`） | **延迟 -24.7%（1.33×）** |
+| **大张量 (256M–1G)** | TP8 1 GiB AR | 81.86 ms *（调优 CTA）* | **62.49 ms**（`Lossless Codec`） | **延迟 -23.7%（1.31×）** |
 
 > **关于无损压缩的适用说明**：压缩加速比取决于张量的指数分布（BF16 正态及含对齐异常值的激活/梯度可稳定降低 22%–25% 延迟；宽指数分布或 FP16 会安全回退到原始字节传输）。`ws.tune()` 会将无损 Codec 与非压缩传输同台竞技，自动按实测结果择优。
 
@@ -57,32 +63,7 @@
 
 ## 系统架构
 
-```mermaid
-flowchart TB
-    subgraph API["用户接口层（CUDA Graph & Eager — AR / AG / RS / Lossless AR）"]
-        WS["Workspace: PcieIpc{AllReduce,AllGather,ReduceScatter} / LosslessAllReduce"]
-    end
-
-    subgraph MATRIX["多级通信算子矩阵"]
-        direction LR
-        S["小包 (<= 1 MiB)<br/>v0 UNSTAGED / v1 STAGED<br/>SM 直连 P2P IPC"]
-        M["中包 (1 - 4 MiB)<br/>v2 STAGED_RING<br/>v7 TP4 三流 CE 蝶形"]
-        L["大包 (>= 4 MiB)<br/>v4 CE_RING / v8 TP8 CE+RDMA Ring<br/>v9 逐位无损压缩 Codec"]
-        S --> M --> L
-    end
-
-    subgraph CACHE["三层缓存与 1D 下包络调优底座"]
-        direction LR
-        L1["L1: 进程内缓存<br/>已解析配置与 TVM-FFI Handle"]
-        L2["L2: DeepJIT 磁盘缓存<br/>内容哈希 + 原子发布 module.so"]
-        L3["L3: 1D 包络配置缓存<br/>分段 alpha-beta 下包络表"]
-        L1 -.->|未命中| L2
-        L1 -.->|未命中| L3
-    end
-
-    WS --> CACHE
-    CACHE --> MATRIX
-```
+![pcie-comm System Architecture](docs/architecture.svg)
 
 ---
 
@@ -96,7 +77,7 @@ flowchart TB
 ### 安装
 
 ```bash
-git clone --recursive https://github.com/your-org/pcie-comm.git
+git clone --recursive https://github.com/dophuongbich921-design/pcie-comm.git
 cd pcie-comm
 pip install -e ".[test]"
 ```

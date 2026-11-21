@@ -47,7 +47,26 @@ A static threshold heuristic (`T = 32 KiB`) suffers severe regret whenever hardw
 
 ---
 
-## 2. Large-Tensor Lossless AllReduce vs Tuned NCCL
+## 2. Small-Payload (Decode) AllReduce vs NCCL 2.32.3
+
+![Small-Payload AllReduce vs NCCL](small_msg_vs_nccl.svg)
+
+On latency-sensitive LLM decode payloads (8 KiB – 1 MiB), `pcie-comm`'s direct SM IPC kernels (`UNSTAGED` / `STAGED`) bypass NCCL's host/ring launch overhead, delivering **1.9×–2.8×** speedup on TP2/TP4 and **up to 7.79×** on dual-island TP8:
+
+| Payload | TP2 NCCL (µs) | TP2 `pcie-comm` (µs) | TP2 Gain | TP4 NCCL (µs) | TP4 `pcie-comm` (µs) | TP4 Gain | TP8 NCCL (µs) | TP8 `pcie-comm` (µs) | TP8 Gain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 KiB | 6.28 | **2.26** | **2.78×** | 8.73 | **3.23** | **2.71×** | 36.76 | **4.72** | **7.79×** |
+| 16 KiB | 6.92 | **2.71** | **2.55×** | 9.58 | **3.67** | **2.61×** | 38.33 | **5.10** | **7.51×** |
+| 32 KiB | 8.44 | **3.40** | **2.48×** | 10.46 | **4.16** | **2.51×** | 41.65 | **5.99** | **6.95×** |
+| 64 KiB | 11.68 | **4.69** | **2.49×** | 14.43 | **7.21** | **2.00×** | 45.82 | **7.71** | **5.95×** |
+| 128 KiB | 17.21 | **7.30** | **2.36×** | 23.42 | **10.22** | **2.29×** | 95.59 | **12.38** | **7.72×** |
+| 256 KiB | 28.74 | **12.77** | **2.25×** | 40.91 | **18.73** | **2.18×** | 125.54 | **23.03** | **5.45×** |
+| 512 KiB | 44.68 | **23.68** | **1.89×** | 71.26 | **36.52** | **1.95×** | 179.78 | **48.97** | **3.67×** |
+| 1 MiB | 68.13 | **45.25** | **1.51×** | 99.58 | **79.21** | **1.26×** | 347.84 | **120.37** | **2.89×** |
+
+---
+
+## 3. Large-Tensor Lossless AllReduce vs Tuned NCCL
 
 ![Large-Tensor Lossless Codec vs Tuned NCCL](lossless_vs_nccl.svg)
 
@@ -76,7 +95,7 @@ Measured on **8× NVIDIA L40S** against **NCCL 2.32.3+cuda12.9** (tuned CTA coun
 
 ---
 
-## 3. Distribution Sensitivity & Scope Disclosure
+## 4. Distribution Sensitivity & Scope Disclosure
 
 The lossless codec preserves every input bit identically (zero quantization, zero precision drop), but its speedup depends on the exponent distribution of the tensor:
 

@@ -32,24 +32,30 @@
 
 Measured on **8× NVIDIA L40S** (PCIe Gen4 x16, dual 4-GPU NUMA islands, BF16 CUDA Graph replay). Full tables & methodology in [docs/benchmarks/README.md](docs/benchmarks/README.md).
 
-### 1. Multi-Tier AllReduce Crossover & 1D Lower Envelope (8 KiB – 256 MiB)
+### 1. Multi-Tier AllReduce Crossover: 1D Lower Envelope vs NCCL (8 KiB – 256 MiB)
 
-![Multi-Tier AllReduce Latency & 1D Envelope Crossover](docs/benchmarks/ar_crossover_tp4.svg)
+![Multi-Tier AllReduce Latency vs NCCL](docs/benchmarks/ar_crossover_tp4.svg)
 
-### 2. Large-Tensor Lossless AllReduce vs Tuned NCCL (256 MiB – 1 GiB)
+### 2. Small-Payload (Decode) AllReduce vs NCCL (8 KiB – 512 KiB)
+
+![Small-Payload AllReduce vs NCCL](docs/benchmarks/small_msg_vs_nccl.svg)
+
+### 3. Large-Tensor Lossless AllReduce vs Tuned NCCL (256 MiB – 1 GiB)
 
 ![Large-Tensor Lossless Codec vs Tuned NCCL](docs/benchmarks/lossless_vs_nccl.svg)
 
-### Summary Table (8× NVIDIA L40S, BF16 CUDA Graph)
+### Summary Table (8× NVIDIA L40S, BF16 CUDA Graph vs NCCL 2.32.3)
 
-| Regime | Workload | Baseline / Tuned NCCL | `pcie-comm` Best | Gain |
+| Regime | Workload | NCCL 2.32.3 | `pcie-comm` Best | Gain vs NCCL |
 | --- | --- | ---: | ---: | ---: |
-| **Tiny / Small** | TP4 32 KiB AR | 20.6 µs *(static seed)* | **3.9 µs** (`v1 STAGED`) | **5.25× faster** |
-| **Tiny / Small** | TP8 32 KiB AR | 43.3 µs *(static seed)* | **5.3 µs** (`v0 UNSTAGED`) | **8.21× faster** |
-| **Medium–Large** | TP4 64 MiB AR | 6.73 ms *(static SM ring)* | **3.90 ms** (`v4 CE_RING`) / **3.16 ms** (`v9 CODEC`) | **1.72× – 2.13×** |
-| **Large (256M–1G)** | TP2 1 GiB AR | 45.51 ms *(Tuned NCCL 2.32)* | **34.44 ms** (`Lossless Codec`) | **-24.3% (1.32×)** |
-| **Large (256M–1G)** | TP4 1 GiB AR | 67.60 ms *(Tuned NCCL 2.32)* | **50.93 ms** (`Lossless Codec`) | **-24.7% (1.33×)** |
-| **Large (256M–1G)** | TP8 1 GiB AR | 81.86 ms *(Tuned NCCL 2.32)* | **62.49 ms** (`Lossless Codec`) | **-23.7% (1.31×)** |
+| **Small (Decode)** | TP2 8 KiB / 128 KiB AR | 6.28 µs / 17.21 µs | **2.26 µs** / **7.30 µs** | **2.78× / 2.36× faster** |
+| **Small (Decode)** | TP4 8 KiB / 128 KiB AR | 8.73 µs / 23.42 µs | **3.23 µs** / **10.22 µs** | **2.71× / 2.29× faster** |
+| **Small (Decode)** | TP8 8 KiB / 128 KiB AR | 36.76 µs / 95.59 µs | **4.72 µs** / **12.38 µs** | **7.79× / 7.72× faster** |
+| **Small (Decode)** | TP8 512 KiB / 1 MiB AR | 179.78 µs / 347.84 µs | **48.97 µs** / **120.37 µs** | **3.67× / 2.89× faster** |
+| **Medium–Large** | TP4 64 MiB AR | 4.55 ms | **3.16 ms** (`v9 CODEC`) | **1.44× faster** |
+| **Large (256M–1G)** | TP2 1 GiB AR | 45.51 ms *(tuned CTA)* | **34.44 ms** (`Lossless Codec`) | **-24.3% (1.32×)** |
+| **Large (256M–1G)** | TP4 1 GiB AR | 67.60 ms *(tuned CTA)* | **50.93 ms** (`Lossless Codec`) | **-24.7% (1.33×)** |
+| **Large (256M–1G)** | TP8 1 GiB AR | 81.86 ms *(tuned CTA)* | **62.49 ms** (`Lossless Codec`) | **-23.7% (1.31×)** |
 
 > **Note on Lossless Codec**: Speedup depends on tensor exponent distribution (BF16 normal & aligned-outlier activations/gradients achieve 22%–25% reduction; wide-exponent or FP16 tensors safely fall back to raw transport). `ws.tune()` evaluates codec alongside non-codec transports and picks the fastest winner automatically.
 
@@ -57,32 +63,7 @@ Measured on **8× NVIDIA L40S** (PCIe Gen4 x16, dual 4-GPU NUMA islands, BF16 CU
 
 ## System Architecture
 
-```mermaid
-flowchart TB
-    subgraph API["User API (CUDA Graph & Eager — AR / AG / RS / Lossless AR)"]
-        WS["Workspace: PcieIpc{AllReduce,AllGather,ReduceScatter} / LosslessAllReduce"]
-    end
-
-    subgraph MATRIX["Multi-Tier Communication Operator Matrix"]
-        direction LR
-        S["Small Payloads (<= 1 MiB)<br/>v0 UNSTAGED / v1 STAGED<br/>Direct SM P2P IPC"]
-        M["Medium Payloads (1 - 4 MiB)<br/>v2 STAGED_RING<br/>v7 TP4 3-Stream CE Butterfly"]
-        L["Large Payloads (>= 4 MiB)<br/>v4 CE_RING / v8 TP8 CE+RDMA Ring<br/>v9 Bit-Exact Lossless Codec"]
-        S --> M --> L
-    end
-
-    subgraph CACHE["Three-Tier Caching & 1D Envelope Autotuner"]
-        direction LR
-        L1["L1: In-Process Cache<br/>Resolved Config & TVM-FFI Handles"]
-        L2["L2: DeepJIT DiskCache<br/>Content-Hashed Atomic module.so"]
-        L3["L3: 1D Envelope Config Cache<br/>Piecewise alpha-beta Lower Envelope"]
-        L1 -.->|miss| L2
-        L1 -.->|miss| L3
-    end
-
-    WS --> CACHE
-    CACHE --> MATRIX
-```
+![pcie-comm System Architecture](docs/architecture.svg)
 
 ---
 
@@ -96,7 +77,7 @@ flowchart TB
 ### Installation
 
 ```bash
-git clone --recursive https://github.com/your-org/pcie-comm.git
+git clone --recursive https://github.com/dophuongbich921-design/pcie-comm.git
 cd pcie-comm
 pip install -e ".[test]"
 ```
