@@ -2,7 +2,7 @@
 
 # pcie-comm
 
-**High-Performance PCIe IPC Collectives with 1D Envelope Autotuning, CE/RDMA Pipelining & Bit-Exact Lossless Compression**
+**High-Performance PCIe IPC Collectives with 1D Envelope Autotuning, CE Pipelining & Bit-Exact Lossless Compression**
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg?logo=python&logoColor=white)](pyproject.toml)
@@ -16,48 +16,31 @@
 
 ---
 
-`pcie-comm` is a standalone, CUDA-Graph-native collective communication library (`AllReduce`, `AllGather`, `ReduceScatter`) engineered for single-node **PCIe multi-GPU** servers (2 / 4 / 8 GPUs). It eliminates PCIe switch and dual-socket NUMA bottlenecks without requiring NVLink, root privileges, or driver modifications.
+`pcie-comm` is a standalone, CUDA-Graph-native collective communication library (`AllReduce`, `AllGather`, `ReduceScatter`) engineered for single-node **PCIe multi-GPU** servers (2 / 4 / 8 GPUs). It optimizes communication across PCIe switches and NUMA sockets without requiring NVLink, root privileges, or driver modifications.
 
 ### Core Features
 
-- **Multi-Tier Collective Operator Matrix**: Automatically spans tiny-payload SM kernels (`UNSTAGED` / `STAGED`), medium-payload `STAGED_RING`, Copy Engine rings & **TP4 3-stream CE Butterfly**, and **TP8 Intra-Island CE + Cross-Island GPUDirect RDMA Ring**.
-- **On-the-Fly Bit-Exact Lossless Codec**: Compresses BF16/FP16 exponent windows with a shared outlier pool inside CUDA Graph replay — cutting 256 MiB – 1 GiB AllReduce latency by **21.9% – 24.7% vs tuned NCCL** with zero quantization and automatic raw fallback.
+- **Multi-Tier Collective Operator Matrix**: Automatically spans tiny-payload SM kernels (`UNSTAGED` / `STAGED`), medium-payload `STAGED_RING`, Copy Engine rings, TP4 two-stream CE Butterfly, and compressed ring and recursive-doubling AllGather.
+- **On-the-Fly Bit-Exact Lossless Codec**: Compresses BF16 exponent windows with a shared outlier pool inside CUDA Graph replay. Earlier codec benchmarks reduced 256 MiB – 1 GiB BF16 randn AllReduce latency by **27.8%–31.2% vs tuned NCCL 2.29.7** on two and four L40S GPUs with zero quantization and automatic raw fallback.
 - **1D Payload-Bytes Envelope Autotuner**: Discovers exact hardware algorithm crossovers via sparse anchor scans and secant bisection, compiling an Alignment-Pareto piecewise $\alpha\text{-}\beta$ lower envelope (**up to 5.25× faster on TP4 / 8.21× on TP8** than static heuristics).
 - **Three-Tier Zero-Recompile Caching**: Combines in-process FFI handle reuse, **DeepJIT** atomic C++ disk caching (`builds == 0` on warm restarts), and persisted 1D envelope configs.
 - **Drop-In & Self-Contained**: Pure `pip install` with bundled CUDA kernels and TVM-FFI bindings — no external collective framework dependency required.
 
 ---
 
-## Performance Highlights
+## Performance
 
-Measured on **8× NVIDIA L40S** (PCIe Gen4 x16, dual 4-GPU NUMA islands, BF16 CUDA Graph replay). Full tables & methodology in [docs/benchmarks/README.md](docs/benchmarks/README.md).
+NVIDIA L40S · PCIe Gen4 x16 · BF16 · CUDA Graph replay. [Benchmark methodology](docs/benchmarks/README.md)
 
-### 1. Multi-Tier AllReduce Crossover: 1D Lower Envelope vs NCCL (8 KiB – 256 MiB)
+![TP4 AllReduce latency by algorithm, with the measured lower envelope and NCCL](docs/benchmarks/ar_crossover_tp4.svg)
 
-![Multi-Tier AllReduce Latency vs NCCL](docs/benchmarks/ar_crossover_tp4.svg)
+![Small-message AllReduce latency on two, four and eight GPUs](docs/benchmarks/small_msg_vs_nccl.svg)
 
-### 2. Small-Payload (Decode) AllReduce vs NCCL (8 KiB – 512 KiB)
+![Large-tensor lossless AllReduce versus tuned NCCL on BF16 randn inputs](docs/benchmarks/lossless_vs_nccl.svg)
 
-![Small-Payload AllReduce vs NCCL](docs/benchmarks/small_msg_vs_nccl.svg)
+![Small-message AllGather latency on two, four and eight GPUs](docs/benchmarks/ag_small_vs_nccl.svg)
 
-### 3. Large-Tensor Lossless AllReduce vs Tuned NCCL (256 MiB – 1 GiB)
-
-![Large-Tensor Lossless Codec vs Tuned NCCL](docs/benchmarks/lossless_vs_nccl.svg)
-
-### Summary Table (8× NVIDIA L40S, BF16 CUDA Graph vs NCCL 2.32.3)
-
-| Regime | Workload | NCCL 2.32.3 | `pcie-comm` Best | Gain vs NCCL |
-| --- | --- | ---: | ---: | ---: |
-| **Small (Decode)** | TP2 8 KiB / 128 KiB AR | 6.28 µs / 17.21 µs | **2.26 µs** / **7.30 µs** | **2.78× / 2.36× faster** |
-| **Small (Decode)** | TP4 8 KiB / 128 KiB AR | 8.73 µs / 23.42 µs | **3.23 µs** / **10.22 µs** | **2.71× / 2.29× faster** |
-| **Small (Decode)** | TP8 8 KiB / 128 KiB AR | 36.76 µs / 95.59 µs | **4.72 µs** / **12.38 µs** | **7.79× / 7.72× faster** |
-| **Small (Decode)** | TP8 512 KiB / 1 MiB AR | 179.78 µs / 347.84 µs | **48.97 µs** / **120.37 µs** | **3.67× / 2.89× faster** |
-| **Medium–Large** | TP4 64 MiB AR | 4.55 ms | **3.16 ms** (`v9 CODEC`) | **1.44× faster** |
-| **Large (256M–1G)** | TP2 1 GiB AR | 45.51 ms *(tuned CTA)* | **34.44 ms** (`Lossless Codec`) | **-24.3% (1.32×)** |
-| **Large (256M–1G)** | TP4 1 GiB AR | 67.60 ms *(tuned CTA)* | **50.93 ms** (`Lossless Codec`) | **-24.7% (1.33×)** |
-| **Large (256M–1G)** | TP8 1 GiB AR | 81.86 ms *(tuned CTA)* | **62.49 ms** (`Lossless Codec`) | **-23.7% (1.31×)** |
-
-> **Note on Lossless Codec**: Speedup depends on tensor exponent distribution (BF16 normal & aligned-outlier activations/gradients achieve 22%–25% reduction; wide-exponent or FP16 tensors safely fall back to raw transport). `ws.tune()` evaluates codec alongside non-codec transports and picks the fastest winner automatically.
+![Large-tensor BF16 randn AllGather latency versus tuned NCCL](docs/benchmarks/ag_large_vs_nccl.svg)
 
 ---
 
@@ -116,6 +99,7 @@ with PcieIpcAllReduceWorkspace(
 
 # --- AllGather & ReduceScatter ---
 with PcieIpcAllGatherWorkspace(dist.group.WORLD, max_numel=8 * 4096, dtype=torch.bfloat16) as ag:
+    ag.tune()  # Run once to compare raw transport, compressed ring and compressed recursive doubling
     gathered = ag.all_gather(x)  # [world * 8, 4096]
 
 with PcieIpcReduceScatterWorkspace(dist.group.WORLD, max_numel=8 * 4096, dtype=torch.bfloat16) as rs:
@@ -124,20 +108,21 @@ with PcieIpcReduceScatterWorkspace(dist.group.WORLD, max_numel=8 * 4096, dtype=t
 dist.destroy_process_group()
 ```
 
+By default, AllReduce tuning measures eager launches for payloads of at least 64 MiB per rank or batches above 512. Smaller requests use CUDA Graph replay measurements. Set the serving threshold with `ws.tune([4096], cudagraph_max_batch=256)`, or use zero for eager-only measurements. All ranks must pass the same threshold.
+
+On TP2, TP4 and TP8, ordinary BF16 `ag.all_gather(x)` uses the measured winner for the local shard size, or a raw seed without a matching tuning cache. The compressed schedules share one extra allocation per rank of `world_size × max_numel × 2` bytes plus 32 KiB. Pass `enable_codec=False` to keep only raw candidates. FP16 and FP32 use raw transport. To use compressed recursive doubling directly with its smaller TP4/TP8 workspace, use `LosslessAllGatherWorkspace(group, max_numel)`.
+
 ### 2. Large-Tensor Lossless AllReduce (CUDA Graph)
 
 ```python
 import torch
 import torch.distributed as dist
-from pcie_comm import LosslessAllReduceWorkspace, RdmaRingConfig
-
-tp = dist.get_world_size()
-rdma = RdmaRingConfig(("mlx5_0", "mlx5_1"), proxy_cpus=(28, 60)) if tp == 8 else None
+from pcie_comm import LosslessAllReduceWorkspace
 
 x = torch.randn(1, 128 * 1024 * 1024, device="cuda", dtype=torch.bfloat16)  # 256 MiB
 y = torch.empty_like(x)
 
-ws = LosslessAllReduceWorkspace(dist.group.WORLD, x.numel(), rdma=rdma)
+ws = LosslessAllReduceWorkspace(dist.group.WORLD, x.numel())
 ws.all_reduce(x, y)  # Warmup & check before CUDA Graph capture
 torch.cuda.synchronize()
 dist.barrier()
@@ -167,9 +152,9 @@ torchrun --standalone --nproc_per_node=4 benchmarks/bench_collectives.py \
 
 | Guide | Description |
 | --- | --- |
-| [docs/architecture.md](docs/architecture.md) | Operator matrix (`v0`–`v9`), TP4 CE Butterfly, TP8 RDMA Ring, Lossless Codec wire format, DeepJIT cache internals, and upstream provenance |
-| [docs/tuning.md](docs/tuning.md) | 1D Payload-Bytes Lower-Envelope autotuner, cache key schemas, RDMA configuration, validation & code formatting |
-| [docs/benchmarks/README.md](docs/benchmarks/README.md) | Complete L40S crossover tables, regret analysis, large-tensor NCCL comparisons, and distribution sensitivity |
+| [docs/architecture.md](docs/architecture.md) | Operator matrix (`v0`–`v12`), TP4 CE Butterfly, TP8 AllGather, Lossless Codec wire format, DeepJIT cache internals, and upstream provenance |
+| [docs/tuning.md](docs/tuning.md) | 1D Payload-Bytes Lower-Envelope autotuner, cache key schemas, TP8 rank placement, validation & code formatting |
+| [docs/benchmarks/README.md](docs/benchmarks/README.md) | Hardware, timing protocol, correctness checks and how to read the AllReduce and AllGather charts |
 | [benchmarks/README.md](benchmarks/README.md) | Reproducible `bench_collectives.py` CLI reference and recipes |
 
 ## License & Acknowledgments

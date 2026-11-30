@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 410" width="960" height="410">
+<defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .title { font-size: 17px; font-weight: 700; fill: #0f172a; }
+    .subtitle { font-size: 12px; fill: #475569; }
+    .panel-title { font-size: 13px; font-weight: 700; fill: #1e293b; }
+    .tick { font-size: 10.5px; fill: #64748b; }
+    .val { font-size: 9.5px; font-weight: 600; fill: #059669; }
+    .legend { font-size: 12px; fill: #1e293b; font-weight: 500; }
+  </style>
+</defs>
+<rect width="960" height="410" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" />
+<text x="36" y="30" class="title">Large-Tensor BF16 AllGather Latency: Lossless Codec vs Tuned NCCL</text>
+<text x="36" y="49" class="subtitle">8× NVIDIA L40S (PCIe Gen4 x16, NCCL 2.29.7, CUDA Graph replay) — BF16 randn, 256 MiB – 1 GiB per rank</text>
+<text x="189.0" y="74" text-anchor="middle" class="panel-title">TP2 (Intra-Island IPC)</text>
+<rect x="54" y="84" width="270" height="264" fill="#f8fafc" stroke="#e2e8f0" rx="4" />
+<line x1="54" y1="348.0" x2="324" y2="348.0" stroke="#e2e8f0" stroke-width="1" />
+<text x="48" y="351.5" text-anchor="end" class="tick">0</text>
+<line x1="54" y1="282.0" x2="324" y2="282.0" stroke="#e2e8f0" stroke-width="1" />
+<text x="48" y="285.5" text-anchor="end" class="tick">15</text>
+<line x1="54" y1="216.0" x2="324" y2="216.0" stroke="#e2e8f0" stroke-width="1" />
+<text x="48" y="219.5" text-anchor="end" class="tick">30</text>
+<line x1="54" y1="150.0" x2="324" y2="150.0" stroke="#e2e8f0" stroke-width="1" />
+<text x="48" y="153.5" text-anchor="end" class="tick">45</text>
+<line x1="54" y1="84.0" x2="324" y2="84.0" stroke="#e2e8f0" stroke-width="1" />
+<text x="48" y="87.5" text-anchor="end" class="tick">60</text>
+<text x="16" y="216.0" text-anchor="middle" transform="rotate(-90 16 216.0)" class="tick" font-weight="600">Latency (ms)</text>
+<rect x="63.2" y="290.8" width="15" height="57.2" rx="2" fill="#64748b"><title>nccl · 12.993 ms</title></rect>
+<rect x="80.2" y="290.8" width="15" height="57.2" rx="2" fill="#93c5fd"><title>RECURSIVE_DOUBLING · 13.004 ms</title></rect>
+<rect x="97.2" y="307.9" width="15" height="40.1" rx="2" fill="#10b981"><title>LOSSLESS_CODEC · 9.117 ms</title></rect>
+<text x="87.8" y="284.8" text-anchor="middle" class="val">-29.8%<title>Codec latency change vs tuned NCCL</title></text>
+<text x="87.8" y="364" text-anchor="middle" class="tick">256 MiB</text>
+<rect x="130.8" y="234.0" width="15" height="114.0" rx="2" fill="#64748b"><title>nccl · 25.908 ms</title></rect>
+<rect x="147.8" y="233.4" width="15" height="114.6" rx="2" fill="#93c5fd"><title>RECURSIVE_DOUBLING · 26.042 ms</title></rect>
+<rect x="164.8" y="270.4" width="15" height="77.6" rx="2" fill="#10b981"><title>LOSSLESS_CODEC · 17.639 ms</title></rect>
+<text x="155.2" y="227.4" text-anchor="middle" class="val">-31.9%<title>Codec latency change vs tuned NCCL</title></text>
+<text x="155.2" y="364" text-anchor="middle" class="tick">512 MiB</text>
+<rect x="198.2" y="177.5" width="15" height="170.5" rx="2" fill="#64748b"><title>nccl · 38.753 ms</title></rect>
+<rect x="215.2" y="176.1" width="15" height="171.9" rx="2" fill="#93c5fd"><title>RECURSIVE_DOUBLING · 39.078 ms</title></rect>
+<rect x="232.2" y="227.9" width="15" height="120.1" rx="2" fill="#10b981"><title>LOSSLESS_CODEC · 27.304 ms</title></rect>
+<text x="222.8" y="170.1" text-anchor="middle" class="val">-29.5%<title>Codec latency change vs tuned NCCL</title></text>
+<text x="222.8" y="364" text-anchor="middle" class="tick">768 MiB</text>
+<rect x="265.8" y="120.3" width="15" height="227.7" rx="2" fill="#64748b"><title>nccl · 51.740 ms</title></rect>
+<rect x="282.8" y="118.8" width="15" height="229.2" rx="2" fill="#93c5fd"><title>RECURSIVE_DOUBLING · 52.096 ms</title></rect>
+<rect x="299.8" y="191.8" width="15" height="156.2" rx="2" fill="#10b981"><title>LOSSLESS_CODEC · 35.494 ms</title></rect>
+<text x="290.2" y="112.8" text-anchor="middle" class="val">-31.4%<title>Codec latency change vs tuned NCCL</title></text>
+<text x="290.2" y="364" text-anchor="middle" class="tick">1 GiB</text>
+<text x="497.0" y="74" text-anchor="middle" class="panel-title">TP4 (Intra-Island IPC)</text>
+<rect x="362" y="84" width="270" height="264" fill="#f8fafc" stroke="#e2e8f0" rx="4" />
+<line x1="362" y1="348.0" x2="632" y2="348.0" stroke="#e2e8f0" stroke-width="1" />
+<text x="356" y="351.5" text-anchor="end" class="tick">0</text>
+<line x1="362" y1="282.0" x2="632" y2="282.0" stroke="#e2e8f0" stroke-width="1" />
+<text x="356" y="285.5" text-anchor="end" class="tick">50</text>
+<line x1="362" y1="216.0" x2="632" y2="216.0" stroke="#e2e8f0" stroke-width="1" />
+<text x="356" y="219.5" text-anchor="end" class="tick">100</text>
+<line x1="362" y1="150.0" x2="632" y2="150.0" stroke="#e2e8f0" stroke-width="1" />
+<text x="356" y="153.5" text-anchor="end" class="tick">150</text>
+<line x1="362" y1="84.0" x2="632" y2="84.0" stroke="#e2e8f0" stroke-width="1" />
+<text x="356" y="87.5" text-anchor="end" class="tick">200</text>
+<rect x="371.2" y="299.5" width="15" height="48.5" rx="2" fill="#64748b"><title>nccl · 36.733 ms</title></rect>
+<rect x="388.2" y="296.6" width="15" height="51.4" rx="2" fill="#93c5fd"><title>RECURSIVE_DOUBLING · 38.911 ms</title></rect>
+<rect x="405.2" y="313.1" width="15" height="34.9" rx="2" fill="#10b981"><title>LOSSLESS_CODEC · 26.450 ms</title></rect>
+<text x="395.8" y="290.6" text-anchor="middle" class="val">-28.0%<title>Codec latency change vs tuned NCCL</title></text>
+<text x="395.8" y="364" text-anchor="middle" class="tick">256 MiB</text>
+<rect x="438.8" y="251.1" width="15" height="96.9" rx="2" fill="#64748b"><title>nccl · 73.419 ms</title></rect>
+<rect x="455.8" y="244.7" width="15" height="103.3" rx="2" fill="#93c5fd"><title>RECURSIVE_DOUBLING · 78.266 ms</title></rect>
+<rect x="472.8" y="277.7" width="15" height="70.3" rx="2" fill="#10b981"><title>LOSSLESS_CODEC · 53.270 ms</title></rect>
+<text x="463.2" y="238.7" text-anchor="middle" class="val">-27.4%<title>Codec latency change vs tuned NCCL</title></text>
+<text x="463.2" y="364" text-anchor="middle" class="tick">512 MiB</text>
+<rect x="506.2" y="202.7" width="15" height="145.3" rx="2" fill="#64748b"><title>nccl · 110.068 ms</title></rect>
+<rect x="523.2" y="193.4" width="15" height="154.6" rx="2" fill="#93c5fd"><title>RECURSIVE_DOUBLING · 117.127 ms</title></rect>
+<rect x="540.2" y="241.4" width="15" height="106.6" rx="2" fill="#10b981"><title>LOSSLESS_CODEC · 80.757 ms</title></rect>
+<text x="530.8" y="187.4" text-anchor="middle" class="val">-26.6%<title>Codec latency change vs tuned NCCL</title></text>
+<text x="530.8" y="364" text-anchor="middle" class="tick">768 MiB</text>
+<rect x="573.8" y="154.3" width="15" height="193.7" rx="2" fill="#64748b"><title>nccl · 146.753 ms</title></rect>
+<rect x="590.8" y="141.7" width="15" height="206.3" rx="2" fill="#93c5fd"><title>RECURSIVE_DOUBLING · 156.251 ms</title></rect>
+<rect x="607.8" y="206.5" width="15" height="141.5" rx="2" fill="#10b981"><title>LOSSLESS_CODEC · 107.232 ms</title></rect>
+<text x="598.2" y="135.7" text-anchor="middle" class="val">-26.9%<title>Codec latency change vs tuned NCCL</title></text>
+<text x="598.2" y="364" text-anchor="middle" class="tick">1 GiB</text>
+<text x="805.0" y="74" text-anchor="middle" class="panel-title">TP8 (Cross-Island IPC)</text>
+<rect x="670" y="84" width="270" height="264" fill="#f8fafc" stroke="#e2e8f0" rx="4" />
+<text x="680" y="103" class="tick">Codec unavailable · GPUDirect registration</text>
+<line x1="670" y1="348.0" x2="940" y2="348.0" stroke="#e2e8f0" stroke-width="1" />
+<text x="664" y="351.5" text-anchor="end" class="tick">0</text>
+<line x1="670" y1="282.0" x2="940" y2="282.0" stroke="#e2e8f0" stroke-width="1" />
+<text x="664" y="285.5" text-anchor="end" class="tick">125</text>
+<line x1="670" y1="216.0" x2="940" y2="216.0" stroke="#e2e8f0" stroke-width="1" />
+<text x="664" y="219.5" text-anchor="end" class="tick">250</text>
+<line x1="670" y1="150.0" x2="940" y2="150.0" stroke="#e2e8f0" stroke-width="1" />
+<text x="664" y="153.5" text-anchor="end" class="tick">375</text>
+<line x1="670" y1="84.0" x2="940" y2="84.0" stroke="#e2e8f0" stroke-width="1" />
+<text x="664" y="87.5" text-anchor="end" class="tick">500</text>
+<rect x="679.2" y="303.8" width="15" height="44.2" rx="2" fill="#64748b"><title>nccl · 83.637 ms</title></rect>
+<rect x="696.2" y="293.1" width="15" height="54.9" rx="2" fill="#93c5fd"><title>COPY_ENGINE · 103.895 ms</title></rect>
+
+
+<text x="703.8" y="364" text-anchor="middle" class="tick">256 MiB</text>
+<rect x="746.8" y="259.7" width="15" height="88.3" rx="2" fill="#64748b"><title>nccl · 167.226 ms</title></rect>
+<rect x="763.8" y="238.4" width="15" height="109.6" rx="2" fill="#93c5fd"><title>COPY_ENGINE · 207.596 ms</title></rect>
+
+
+<text x="771.2" y="364" text-anchor="middle" class="tick">512 MiB</text>
+<rect x="814.2" y="215.6" width="15" height="132.4" rx="2" fill="#64748b"><title>nccl · 250.765 ms</title></rect>
+<rect x="831.2" y="182.9" width="15" height="165.1" rx="2" fill="#93c5fd"><title>COPY_ENGINE · 312.620 ms</title></rect>
+
+
+<text x="838.8" y="364" text-anchor="middle" class="tick">768 MiB</text>
+<rect x="881.8" y="171.5" width="15" height="176.5" rx="2" fill="#64748b"><title>nccl · 334.360 ms</title></rect>
+<rect x="898.8" y="127.8" width="15" height="220.2" rx="2" fill="#93c5fd"><title>COPY_ENGINE · 417.090 ms</title></rect>
+
+
+<text x="906.2" y="364" text-anchor="middle" class="tick">1 GiB</text>
+<rect x="185" y="382" width="14" height="10" rx="2" fill="#64748b" />
+<text x="205" y="391" class="legend">Tuned NCCL 2.29.7</text>
+<rect x="352.6" y="382" width="14" height="10" rx="2" fill="#93c5fd" />
+<text x="372.6" y="391" class="legend">pcie-comm Raw AllGather</text>
+<rect x="656.2" y="382" width="14" height="10" rx="2" fill="#10b981" />
+<text x="676.2" y="391" class="legend">pcie-comm Lossless Codec (Ours)</text>
+</svg>

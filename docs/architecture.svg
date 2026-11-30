@@ -59,7 +59,7 @@
 <line x1="616" y1="353" x2="648" y2="353" stroke="#64748b" stroke-width="1.8" marker-end="url(#arr)"/>
 <rect x="652" y="300" width="264" height="106" rx="8" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.4"/>
 <text x="784" y="322" text-anchor="middle" class="card-title">Large Payloads (≥ 4 MiB)</text>
-<text x="784" y="342" text-anchor="middle" class="card-sub">v4 CE_RING  /  v8 TP8 CE+RDMA Ring</text>
+<text x="784" y="342" text-anchor="middle" class="card-sub">v4 CE_RING  /  v5 CE_ISLAND</text>
 <text x="784" y="360" text-anchor="middle" class="card-sub">v9 Bit-Exact Lossless Exponent Codec</text>
 <text x="784" y="382" text-anchor="middle" class="pill" fill="#065f46">256M–1G: -22% to -24.7% vs NCCL</text>
 </svg>

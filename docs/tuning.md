@@ -2,7 +2,7 @@
 
 ## 1. 1D Payload-Bytes Envelope Autotuner
 
-All three collective workspaces (`PcieIpcAllReduceWorkspace`, `PcieIpcAllGatherWorkspace`, `PcieIpcReduceScatterWorkspace`) share a unified **1D Payload-Bytes Lower-Envelope Autotuner** (`format_version: 2`).
+All three collective workspaces (`PcieIpcAllReduceWorkspace`, `PcieIpcAllGatherWorkspace`, `PcieIpcReduceScatterWorkspace`) share a unified **1D Payload-Bytes Lower-Envelope Autotuner** (`format_version: 3`).
 
 Instead of exhaustively tuning every `(batch, hidden)` pair, `ws.tune()` models collective latency as a 1D function of payload byte size:
 
@@ -26,6 +26,12 @@ print(ws.tuning_envelope())
 configs = ws.tune(hiddens=[4096, 8192])
 ```
 
+AllGather defaults to `tune_mode="auto"`. At 64 MiB per input shard and above, candidate verification, screening and final timing all use direct launches. Below 64 MiB, finalists use CUDA Graph replay. A range crossing the boundary fits two independent envelopes. For deployments that always launch directly, construct `PcieIpcAllGatherWorkspace(..., tune_mode="eager")` on every rank. Pass the same option on restart to select the eager fit at all sizes. Explicit `"graph"` selects graph profiling throughout. ReduceScatter accepts these modes and retains its graph default. For both collectives, eager and graph measurements coexist in the same cache file. A graph-only entry with a matching candidate-set signature still serves graph lookups. Rerun tuning after a candidate-set version change. To inspect the envelope used for a size, call `ws.tuning_envelope(payload_bytes=...)`.
+
+AllReduce defaults to `cudagraph_max_batch="auto"`. It times direct launches for payloads of 64 MiB per rank or more, and for batches over 512. A smaller payload with a batch of at most 512 uses graph timing. An explicit integer selects the historical batch-only policy at all payload sizes. For example, `ws.tune([4096], cudagraph_max_batch=256)` captures up to 256 tokens, while `cudagraph_max_batch=0` makes every measurement eager. The runtime computes batch as the product of the dimensions preceding the hidden dimension. The cache persists the batch limit and byte boundary with the corresponding envelopes. Existing caches keep their recorded policy; retune to apply the new default. Use `ws.tuning_envelope(batch=..., payload_bytes=...)` for a particular shape.
+
+CUDA eager timing measures host wall time from each single call through stream completion. Warmup and synchronization of the rank barrier finish before the timed samples. The tuner ranks finalists by the maximum rank-local median, using the upper median for even sample counts, matching the eager benchmark.
+
 - **Production runs**: Do **not** call `ws.tune()` on every startup. Pass `tune_cache="./my-cache.json"` to load the persisted envelope with zero tuning overhead.
 - **Explicit `prepare()` before CUDA Graph capture**: Call `ws.prepare([(rows, hidden), ...])` on all ranks before entering `torch.cuda.graph(...)`.
 - **Warmup/Repeat floor**: AR tuning requires `warmup >= 10` and `repeat >= 50` to persist results.
@@ -34,36 +40,21 @@ configs = ws.tune(hiddens=[4096, 8192])
 
 ## 2. Candidate Filtering, Correctness & Cache Keys
 
-- **AllReduce**: Verifies numerical correctness (FP32 reference sum tolerance scaled by dtype and cross-rank $|x|$ sum), runs coarse screening (cross-rank max), keeps the top 48 candidates, and runs CUDA Graph fine timing (cross-rank mean) via `AutoTuner`.
-- **AllGather / ReduceScatter**: Verifies correctness (exact bitwise match for AG; FP32 sum tolerance for RS) and selects winners via eager timing (cross-rank max).
-- **Codec Participation**: `enable_codec=True` (default) includes `LOSSLESS_CODEC` in AR tuning. It searches pieces in `{1, 2, 4, 8, 16, 32, 64}` (capped at `64 / 16 / 4` for TP2 / TP4 / TP8) and reduction grids in `{32, 64, 128, 256}`. Set `enable_codec=False` to disable codec staging allocation (`4×` input on TP2, `6×` on TP4/TP8).
+- **AllReduce**: Verifies numerical correctness (FP32 reference sum tolerance scaled by dtype and cross-rank $|x|$ sum), screens launchable candidates and times survivors in the applicable eager or graph mode, using the maximum across ranks.
+- **AllGather / ReduceScatter**: The tuner screens candidates in eager mode, then measures survivors in the configured timing mode using the slowest rank's latency. AllGather checks the output bytes in rank order. On BF16 it compares raw transport, compressed CE ring and compressed recursive doubling on the same input. Pass `enable_codec=False` to exclude the compressed schedules and their staging allocation. The AllGather cache key includes codec availability.
+- **Codec Participation**: AR tuning includes `LOSSLESS_CODEC` by default for BF16. FP16 uses uncompressed candidates. It searches pieces in `{1, 2, 4, 8, 16, 32, 64}` (capped at `64 / 16 / 4` for TP2 / TP4 / TP8) and reduction grids in `{32, 64, 128, 256}`. CE and codec pieces accept 16-byte payload multiples. Only complete 256-element blocks are encoded, and the final partial block travels raw. Set `enable_codec=False` to disable codec staging allocation (2×, 5× and 4× input capacity for TP2, TP4 and TP8, respectively, plus metadata).
 - **Cache Key Invalidation**:
-  - AR keys include: byte bucket/envelope version, world size, hardware profile, workspace capacity, `max_blocks`, dtype, protocol version, memop capability, GPU logical placement, pipeline/codec flags, RDMA device/port/CPU signature, and sample policy ID.
+  - AR keys include: byte bucket/envelope version, world size, hardware profile, workspace capacity, `max_blocks`, dtype, protocol version, memop capability, GPU logical placement, pipeline/codec flags, and sample policy ID.
   - AG/RS keys include: op/version, shape/envelope version, world size, rank placement fingerprint, `ordered_4plus4`, capacity, `max_blocks`, and dtype.
   - Modifying CUDA kernels or headers automatically invalidates the DeepJIT content hash on the next process launch (already-running processes must restart).
 
 ---
 
-## 3. Configuring TP8 Cross-Island RDMA Ring
+## 3. TP8 rank placement
 
-On 8-GPU dual-island PCIe servers (ranks 0–3 on Island 0, ranks 4–7 on Island 1), pass `RdmaRingConfig` with the InfiniBand HCA names ordered by logical GPU island:
+On verified 4+4 placement, BF16 AllReduce also tunes `LOSSLESS_ISLAND` and `LOSSLESS_ISLAND_STAGGERED`. BF16 AllGather also tunes `LOSSLESS_RELAY_ONE`, `LOSSLESS_RELAY_TWO` and `LOSSLESS_ROTATING_RING` (ID 7). The rotating ring uses the existing eight-bank codec slab. AG tuning signature version 12 also includes `LOSSLESS_ROTATING_RING_3BIT` (ID 8). AR exposes `LOSSLESS_ISLAND_3BIT` (ID 12). Both are independent candidates starting at 64 MiB per-rank BF16 input on ordered TP8. They use the existing island/ring slab and can fall back losslessly on each piece. Retune after upgrading to measure and persist the winning variant. The topology gate applies to explicit configs and persisted tactics. For the per-rank traffic, dedicated workspace footprints and comparisons with the ring, see [TP8 island collectives](benchmarks/tp8_islands.md).
 
-```python
-import torch.distributed as dist
-from pcie_comm import PcieIpcAllReduceWorkspace, RdmaRingConfig
-
-ws = PcieIpcAllReduceWorkspace(
-    group=dist.group.WORLD,
-    max_numel=max_tokens * hidden,
-    rdma=RdmaRingConfig(
-        devices=("mlx5_0", "mlx5_1"),  # Ordered to match Island 0 / Island 1
-        proxy_cpus=(28, 60),           # Optional CPU core pinning
-    ),
-    tune_cache="./ar-tp8-rdma.json",
-)
-```
-
-During initialization, `pcie-comm` collectively validates GPU island ordering, NIC NUMA affinity, active InfiniBand ports, and GPUDirect memory registration. Current RDMA transport uses InfiniBand LID/RC (single-node cross-island; RoCE and multi-node are not yet supported).
+Use a single-host group with peer-accessible GPUs. Assign ranks 0–3 to one island and 4–7 to the other so that only the first compressed AllGather exchange (XOR 4) crosses islands. Construct `LosslessAllGatherWorkspace(group, max_numel)` with the largest rank-local input element count.
 
 ---
 
@@ -72,7 +63,7 @@ During initialization, `pcie-comm` collectively validates GPU island ordering, N
 - Each workspace is bound to a single ordered CUDA stream and does not support concurrent cross-stream calls.
 - All ranks in the process group must invoke workspace methods (`tune`, `prepare`, collective ops, `destroy`) in identical order with matching shapes, dtypes, and configs.
 - Before calling `ws.destroy()`, reset/delete all CUDA Graphs referencing the workspace and call `torch.cuda.synchronize()` + `dist.barrier()`.
-- `LosslessAllReduceWorkspace.compression_stats(pieces=...)` is a synchronous diagnostic helper and must not be called inside CUDA Graph capture or timing regions.
+- After a collective completes, `ws.compression_mode_counts(pieces=...)` returns the rank-local counts of raw, compact and pooled encodes from the last call. `ws.compression_stats()` combines the two compressed modes. Pass the piece count used by the call and collect both diagnostics outside timing and graph capture.
 
 ---
 
@@ -93,10 +84,12 @@ python tools/check_standalone.py --wheel dist/pcie_comm-*.whl
 # 2, 4, or 8 GPUs
 CUDA_VISIBLE_DEVICES=0,1 NPROC_PER_NODE=2 bash scripts/validate_pcie.sh
 
+# Bitwise rank-order and raw-tail checks in eager mode and CUDA Graph replay
+torchrun --standalone --nproc-per-node=4 tools/validate_lossless_ar.py --op ag --numel 524296
+
 # TP4 / TP8 pipeline & stress validation
 torchrun --standalone --nproc-per-node=4 tools/validate_ar_pipelines.py --mib 16 --tune --stress-replays 1000
-torchrun --standalone --nproc-per-node=8 tools/validate_ar_pipelines.py --mib 16 --tune \
-  --rdma-devices mlx5_0 mlx5_1 --proxy-cpus 28 60
+torchrun --standalone --nproc-per-node=8 tools/validate_lossless_ar.py --op ag
 ```
 
 ### Code Formatting

@@ -14,3 +14,5 @@ dist/
 .vscode/
 /archive/
 /artifacts/
+/.gpu-monitor/
+*.nsys-rep

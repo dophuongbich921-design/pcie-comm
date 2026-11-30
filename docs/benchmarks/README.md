@@ -1,111 +1,49 @@
-# Benchmark Results
+# Performance chart methodology
 
-All measurements below were collected on a single **8× NVIDIA L40S** node (Ada Lovelace SM89, PCIe Gen4 x16, two 4-GPU NUMA islands: GPU 0–3 on Socket 0, GPU 4–7 on Socket 1; PIX within island, SYS across islands; CUDA Graph replay).
+The README charts use NVIDIA L40S GPUs connected by PCIe Gen4 x16, with four GPUs per NUMA island. TP2 and TP4 run within one island. TP8 spans both. Measurements used PyTorch 2.13.0+cu129 and NCCL 2.29.7. Each rank generated an independent BF16 input using `torch.randn` with seed `1234 + rank`. Payload sizes refer to the input on each GPU. For AllGather, each rank receives an output of that size multiplied by the number of ranks.
 
-To reproduce on your own hardware, run [`benchmarks/bench_collectives.py`](../../benchmarks/bench_collectives.py).
+## Timing and verification
 
----
+Each point reports the slowest rank’s median CUDA Graph replay time divided by the number of collective calls in the graph. All implementations at a given size received the same input. AllReduce outputs were checked against an FP32 sum before and after timing. AllGather outputs were checked bit for bit in rank order.
 
-## 1. Multi-Tier AllReduce Crossover & 1D Envelope Autotuner
+- **AllReduce crossover and small messages.** Each configuration used 15 measured replays, with 16 calls per graph through 1 MiB, four through 16 MiB and one for larger inputs. The black curve connects the fastest measured pcie-comm configuration at each size. The v6 curve takes the best of one, two or four pieces.
+- **Small AllGather.** Each configuration used 15 measured replays of 16 calls. Blue bars show the fastest measured pcie-comm configuration. The labels give NCCL latency divided by pcie-comm latency.
+- **Large tensors.** Both collectives used 11 measured replays of four calls. The NCCL bar takes the best of its default, one-CTA and two-CTA settings with registered input and output buffers. Codec measurements include encoding, transfer and decoding. These historical TP8 panels show raw transport and NCCL. They predate the pure-PCIe compressed TP8 collectives.
 
-![Multi-Tier AllReduce Latency & 1D Envelope Crossover](ar_crossover_tp4.svg)
+## Pure-PCIe TP8 compressed AllGather
 
-Across 8 KiB – 256 MiB, no single collective algorithm dominates:
-- **≤ 10 KiB**: `v0 UNSTAGED` minimizes kernel launch and staging overhead (**2.89 µs** on TP4, **4.29 µs** on TP8).
-- **16 KiB – 1 MiB**: `v1 STAGED` exploits direct P2P writes into staged IPC buffers (**3.93 µs @ 32 KiB** on TP4).
-- **1.5 MiB – 2 MiB**: `v2 STAGED_RING` balances latency and ring bandwidth (**159.7 µs @ 2 MiB**).
-- **3 MiB – 64 MiB**: `v4 CE_RING` / `v7 CE_BUTTERFLY` offloads transfers to GPU Copy Engines (**17.2 GB/s** payload bandwidth on TP4, **12.6 GB/s** on TP8).
-- **≥ 4 MiB (BF16 normal)**: `v9 LOSSLESS_CODEC` compresses exponent windows on-the-fly, achieving up to **1.26×** lower latency than the best non-codec transport.
+On coe-11 (two four-GPU L40S islands), both schedules used identical BF16 normal inputs, two pieces per shard and a decode grid of 64. The reference used the CE ring from commit `162ddcd` with its world-size checks and peer-pointer array extended to eight ranks for this comparison. Each output was checked bit for bit. The times below are the maximum across ranks of the median of 11 CUDA Graph replays, with four AllGather calls per replay.
 
-### TP4 Pipelined BF16 AllReduce Latency (µs)
+| Local shard per rank | Seven-hop CE ring | Three-stage CE recursive doubling |
+| ---: | ---: | ---: |
+| 1 MiB | 0.363 ms | 0.678 ms |
+| 16 MiB | 4.300 ms | 5.344 ms |
+| 64 MiB | 16.912 ms | 20.276 ms |
 
-| Payload | `v0 UNSTAGED` | `v1 STAGED` | `v2 STAGED_RING` | `v4 CE_RING` | `v7 CE_BUTTERFLY` | `v9 LOSSLESS_CODEC` | Winner |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 8 KiB | **2.9** | 3.1 | 16.5 | 76.4 | 75.0 | 88.0 | `v0` |
-| 16 KiB | 3.9 | **3.4** | 17.3 | 76.7 | 75.4 | 85.3 | `v1` |
-| 32 KiB | 5.9 | **3.9** | 18.7 | 77.4 | 76.0 | 85.9 | `v1` |
-| 64 KiB | 9.9 | **5.7** | 20.8 | 78.7 | 77.1 | 87.3 | `v1` |
-| 128 KiB | 18.0 | **10.1** | 25.9 | 82.0 | 80.6 | 92.8 | `v1` |
-| 256 KiB | 34.9 | **18.8** | 34.6 | 88.2 | 87.4 | 98.6 | `v1` |
-| 512 KiB | 68.7 | **36.7** | 52.4 | 105.0 | 101.1 | 107.3 | `v1` |
-| 1 MiB | 138.0 | **82.7** | 87.8 | 132.1 | 122.4 | 127.2 | `v1` |
-| 2 MiB | 280.6 | 186.4 | **159.7** | 194.6 | 172.5 | 175.1 | `v2` |
-| 4 MiB | 579.6 | 404.5 | 304.1 | 274.4 | 290.8 | **262.1** | `v9` |
-| 8 MiB | 1,162.2 | 840.7 | 589.8 | 516.1 | 534.5 | **454.7** | `v9` |
-| 16 MiB | 2,356.2 | 1,733.6 | 1,181.7 | 1,000.4 | 1,019.9 | **839.7** | `v9` |
-| 32 MiB | 4,919.3 | 3,463.2 | 2,365.4 | 1,970.2 | 1,996.8 | **1,626.1** | `v9` |
-| 64 MiB | 9,956.4 | 7,041.0 | 4,845.6 | 3,904.5 | 3,941.3 | **3,161.1** | `v9` |
-| 128 MiB | — | 14,355.5 | 10,334.2 | 7,784.4 | — | **6,201.3** | `v9` |
-| 256 MiB | — | 28,403.7 | 20,720.6 | 15,529.0 | — | **12,295.2** | `v9` |
+For a 64 MiB shard, GPU staging per rank was 512 MiB + 32 KiB for the reference and 384 MiB + 32 KiB for recursive doubling. The latter sends four compressed shards per direction across the island boundary. Its end-to-end latency was higher at all three measured sizes.
 
-### 1D Envelope Autotuner vs Static Heuristic Seed
+For benchmark commands, supported operations and CLI size conventions, see the [collective benchmark guide](../../benchmarks/README.md).
 
-A static threshold heuristic (`T = 32 KiB`) suffers severe regret whenever hardware crossovers shift:
-- **TP4**: Static seed incurs up to **5.25×** regret at 32 KiB (20.6 µs vs 3.9 µs) and **1.72×** at 64 MiB (6.73 ms vs 3.90 ms without codec; **2.12×** vs codec).
-- **TP8**: Static seed incurs up to **8.21×** regret at 32 KiB (43.3 µs vs 5.3 µs) and **1.68×** at 64 MiB (8.95 ms vs 5.33 ms).
-- **1D Envelope Autotuner**: Discovers exact hardware crossovers automatically via sparse anchor sweeps and secant bisection, keeping worst-case regret within **≤ 1.06×** (TP4) / **≤ 1.17×** (TP8).
+## Lossless transport A/B on L40S, 2026-11-24
 
----
+Both builds used the same eight L40S GPUs, with four GPUs per socket, driver 570.124.06, NVCC 12.8.93 and PyTorch 2.13.0+cu126. Input sizes are local to each rank. The fixed-configuration benchmark used four calls per graph, four warmup replays and 15 timed replays. Each process reported the maximum of the rank medians. For the TP4 normal-input table below, each value is the median of three such process runs with the baseline and new build interleaved. Inputs came from independent FP32 normal samples converted to BF16, seeded with 1234 + rank.
 
-## 2. Small-Payload (Decode) AllReduce vs NCCL 2.32.3
+| TP4 AllReduce, 4 pieces, grid 128 | Before (µs) | After (µs) |
+| --- | ---: | ---: |
+| 512 KiB | 240.38 | 158.72 |
+| 1 MiB | 279.55 | 173.82 |
+| 4 MiB | 452.35 | 320.00 |
+| 16 MiB | 1080.57 | 899.58 |
+| 64 MiB | 3474.94 | 3513.86 |
 
-![Small-Payload AllReduce vs NCCL](small_msg_vs_nccl.svg)
+The TP4 owner forwards its encoded quarter and the partner quarter in their original formats. In the four-piece runs this produced 12 encodes per rank, down from 16. A separate run with uniformly random BF16 bit patterns exercised raw fallback at every encode. At 64 MiB the fixed four-piece call took 4.888 ms versus 4.527 ms before. Large fixed-configuration gains depended on topology and data. On normal 64 MiB shards, TP2 AllReduce improved from 2.380 to 2.227 ms and TP4 AllGather took 6.887 ms versus 6.756 ms before.
 
-On latency-sensitive LLM decode payloads (8 KiB – 1 MiB), `pcie-comm`'s direct SM IPC kernels (`UNSTAGED` / `STAGED`) bypass NCCL's host/ring launch overhead, delivering **1.9×–2.8×** speedup on TP2/TP4 and **up to 7.79×** on dual-island TP8:
+The separate TP4 graph-profiler sweep screened valid tactics and timed survivors (10 warmup calls, 50 measured calls). At 1 MiB the best measured uncompressed tactic took 81.2 µs and the best codec tactic took 146.5 µs. At 4 MiB they took 292.2 and 294.2 µs. At 6 MiB the codec won with 384.6 µs versus 419.5 µs. At 64 MiB the best measured codec changed from two pieces/grid 64 at 3.476 ms to two pieces/grid 128 at 3.419 ms. These points apply to this fabric, data and launch mode.
 
-| Payload | TP2 NCCL (µs) | TP2 `pcie-comm` (µs) | TP2 Gain | TP4 NCCL (µs) | TP4 `pcie-comm` (µs) | TP4 Gain | TP8 NCCL (µs) | TP8 `pcie-comm` (µs) | TP8 Gain |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 8 KiB | 6.28 | **2.26** | **2.78×** | 8.73 | **3.23** | **2.71×** | 36.76 | **4.72** | **7.79×** |
-| 16 KiB | 6.92 | **2.71** | **2.55×** | 9.58 | **3.67** | **2.61×** | 38.33 | **5.10** | **7.51×** |
-| 32 KiB | 8.44 | **3.40** | **2.48×** | 10.46 | **4.16** | **2.51×** | 41.65 | **5.99** | **6.95×** |
-| 64 KiB | 11.68 | **4.69** | **2.49×** | 14.43 | **7.21** | **2.00×** | 45.82 | **7.71** | **5.95×** |
-| 128 KiB | 17.21 | **7.30** | **2.36×** | 23.42 | **10.22** | **2.29×** | 95.59 | **12.38** | **7.72×** |
-| 256 KiB | 28.74 | **12.77** | **2.25×** | 40.91 | **18.73** | **2.18×** | 125.54 | **23.03** | **5.45×** |
-| 512 KiB | 44.68 | **23.68** | **1.89×** | 71.26 | **36.52** | **1.95×** | 179.78 | **48.97** | **3.67×** |
-| 1 MiB | 68.13 | **45.25** | **1.51×** | 99.58 | **79.21** | **1.26×** | 347.84 | **120.37** | **2.89×** |
+The bounded wait/decode experiment passed the mixed-mode correctness stress. In an intermediate four-piece TP4 build, enabling it took 1189 µs at 1 MiB and separate waiting took 175 µs. Standalone workspaces expose the experiment with `fuse_wait=True`. The default keeps the separate wait. For mode coverage, the stress driver checks raw, compact and pooled images, changes payloads between replays, and perturbs rank arrival order.
 
----
+The [TP8 comparison table](tp8_tuned_vs_nccl.csv) records the selected AllReduce and AllGather tactics and their timings against default NCCL.
 
-## 3. Large-Tensor Lossless AllReduce vs Tuned NCCL
+The [TP8 rotating-ring measurements](tp8_rotating_ring/README.md) compare seven-round single-peer schedules and include the autotuned 64 MiB result.
 
-![Large-Tensor Lossless Codec vs Tuned NCCL](lossless_vs_nccl.svg)
-
-Measured on **8× NVIDIA L40S** against **NCCL 2.32.3+cuda12.9** (tuned CTA counts with pre-registered buffers) over **3 independent process groups × 21 rounds** (4 AllReduce calls per CUDA Graph; full encode + transport + decode + reduction timed end-to-end):
-
-| Input | TP | Payload / Rank | Tuned NCCL (ms) | Baseline `pcie-comm` (ms) | Lossless Codec (ms) | vs NCCL Latency Drop | Speedup vs NCCL |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `normal` | 2 | 256 MiB | 11.388 | 12.179 | **8.818** | **-22.57%** | **1.29×** |
-| `normal` | 2 | 512 MiB | 22.790 | 24.434 | **17.362** | **-23.82%** | **1.31×** |
-| `normal` | 2 | 768 MiB | 34.141 | 36.688 | **25.887** | **-24.18%** | **1.32×** |
-| `normal` | 2 | 1 GiB | 45.508 | 48.945 | **34.437** | **-24.33%** | **1.32×** |
-| `normal` | 4 | 256 MiB | 16.919 | 16.497 | **12.924** | **-23.61%** | **1.31×** |
-| `normal` | 4 | 512 MiB | 33.802 | 33.141 | **25.557** | **-24.39%** | **1.32×** |
-| `normal` | 4 | 768 MiB | 50.711 | 50.419 | **38.285** | **-24.50%** | **1.32×** |
-| `normal` | 4 | 1 GiB | 67.601 | 67.349 | **50.934** | **-24.65%** | **1.33×** |
-| `normal` | 8 | 256 MiB | 20.496 | 21.240 | **16.006** | **-21.91%** | **1.28×** |
-| `normal` | 8 | 512 MiB | 40.973 | 42.388 | **31.347** | **-23.49%** | **1.31×** |
-| `normal` | 8 | 768 MiB | 61.450 | 63.736 | **46.762** | **-23.90%** | **1.31×** |
-| `normal` | 8 | 1 GiB | 81.863 | 85.354 | **62.488** | **-23.67%** | **1.31×** |
-| `outliers` | 2 | 1 GiB | 45.589 | 48.944 | **34.810** | **-23.64%** | **1.31×** |
-| `outliers` | 4 | 1 GiB | 67.564 | 67.343 | **51.653** | **-23.55%** | **1.31×** |
-| `outliers` | 8 | 1 GiB | 81.898 | 85.470 | **62.860** | **-23.25%** | **1.30×** |
-
-- `normal`: per-rank independent standard normal BF16 tensors regenerated every round.
-- `outliers`: standard normal BF16 with aligned high-exponent outlier (`0x5f80`) injected into element 0 of every 256-element block.
-
----
-
-## 4. Distribution Sensitivity & Scope Disclosure
-
-The lossless codec preserves every input bit identically (zero quantization, zero precision drop), but its speedup depends on the exponent distribution of the tensor:
-
-| Distribution (TP4, 32 MiB) | Codec Latency | Best Non-Codec Transport | Codec Speedup | Compressed Pieces |
-| --- | ---: | ---: | ---: | ---: |
-| BF16 `randn` | 1,626.1 µs | 1,970.2 µs (`v4`) | **1.21×** | 100% |
-| BF16 `uniform` | 1,624.1 µs | 1,970.2 µs (`v4`) | **1.21×** | 100% |
-| BF16 `zeros` | 1,625.1 µs | 1,970.2 µs (`v4`) | **1.21×** | 100% |
-| BF16 `wide` (full exponent span) | 2,156.5 µs | 1,970.2 µs (`v4`) | 0.91× (raw fallback) | 0% |
-
-- **FP16** and **wide-exponent** tensors typically fall back to raw transmission (within ~1–2% of NCCL on 256–512 MiB).
-- Because `v9 LOSSLESS_CODEC` competes directly against non-codec transports in `ws.tune()`, the autotuner automatically avoids selecting it on workloads or hardware where it does not win.
-- Always benchmark with representative model activations/gradients before enabling `LosslessAllReduceWorkspace` explicitly.
+The [large eager TP8 measurements](tp8_large_eager/README.md) time one direct AR or AG call through completion, compare both measurement orders, and record the actual tactics selected and reloaded.
