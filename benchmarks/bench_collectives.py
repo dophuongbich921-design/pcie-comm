@@ -6,6 +6,9 @@ Launch with torchrun on a single node with 2, 4, or 8 PCIe-connected NVIDIA GPUs
     torchrun --standalone --nproc_per_node=4 benchmarks/bench_collectives.py \\
         --ops ar,ag,rs --dtype bf16 --tune --verify \\
         --output-md results.md --output-svg results.svg
+
+The default measures direct eager calls. Pass --mode graph for graph-replay timing.
+Repeat with --pcie-first to reverse the order of the two implementations.
 """
 
 from __future__ import annotations
@@ -16,18 +19,23 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from time import perf_counter_ns
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
 
 from pcie_comm import (
+    LosslessAllGatherWorkspace,
     LosslessAllReduceWorkspace,
     PcieIpcAllGatherWorkspace,
     PcieIpcAllReduceWorkspace,
     PcieIpcReduceScatterWorkspace,
-    RdmaRingConfig,
 )
+from pcie_comm.comm.pcie_ipc_ag_policy import _CODEC_VARIANTS as AG_CODEC_VARIANTS
+from pcie_comm.comm.pcie_ipc_policy import _CODEC_VARIANTS as AR_CODEC_VARIANTS
+from pcie_comm.comm.tuning_data import reduction_matches
+
 
 DTYPE_MAP: Dict[str, torch.dtype] = {
     "bf16": torch.bfloat16,
@@ -39,6 +47,7 @@ OP_LABELS: Dict[str, str] = {
     "ar": "AllReduce",
     "ag": "AllGather",
     "rs": "ReduceScatter",
+    "lossless_ag": "LosslessAllGather",
     "lossless_ar": "LosslessAllReduce",
 }
 
@@ -90,15 +99,42 @@ def make_tensor(
     distribution: str,
     rank: int,
 ) -> torch.Tensor:
+    if distribution == "pooled":
+        if dtype != torch.bfloat16:
+            raise ValueError("the pooled distribution requires BF16")
+        x = torch.ones(shape, device="cuda", dtype=dtype)
+        bits = x.view(torch.int16).flatten()
+        # Five exponent outliers exceed compact's four slots but fit the shared pool.
+        # A rank-dependent mantissa also makes swapped AllGather shards detectable.
+        for offset in range(5):
+            bits[offset::256] = 0x5380  # BF16 2**40
+        bits[5::256] += rank
+        return x
     gen = torch.Generator(device="cuda")
     gen.manual_seed(1234 + rank)
     if distribution == "randn":
-        return torch.randn(shape, device="cuda", dtype=dtype, generator=gen)
+        return torch.randn(shape, device="cuda", dtype=torch.float32, generator=gen).to(dtype)
     if distribution == "uniform":
         return torch.rand(shape, device="cuda", dtype=dtype, generator=gen) * 2.0 - 1.0
     if distribution == "zeros":
         return torch.zeros(shape, device="cuda", dtype=dtype)
     raise ValueError(f"Unsupported distribution: {distribution}")
+
+
+def encoded_piece_counts(op, ws, cfg, device) -> Optional[Dict[str, int]]:
+    """Read last-call encode counts outside timing and only for a selected codec path."""
+    if op in ("lossless_ar", "lossless_ag"):
+        codec, pieces = ws, None
+    elif cfg is not None and (
+        (op == "ar" and cfg.variant in AR_CODEC_VARIANTS)
+        or (op == "ag" and cfg.variant in AG_CODEC_VARIANTS)
+    ):
+        codec, pieces = ws._codec, cfg.blocks
+    else:
+        return None
+    counts = torch.tensor(codec.compression_mode_counts(pieces=pieces), dtype=torch.int64, device=device)
+    dist.all_reduce(counts)
+    return dict(zip(("raw", "compact", "pooled"), counts.tolist()))
 
 
 def busbw_factor(op: str, world_size: int) -> float:
@@ -114,8 +150,9 @@ def time_callable(
     warmup: int,
     iters: int,
     graph_steps: int,
+    prepare_eager: Optional[Callable[[], None]] = None,
 ) -> float:
-    """Return cross-rank max median latency in microseconds."""
+    """Return the slowest rank's median. Eager measures one host call to stream completion."""
     if mode == "graph":
         for _ in range(max(2, warmup)):
             fn()
@@ -146,20 +183,23 @@ def time_callable(
         graph.reset()
         del graph
     else:
+        stream = torch.cuda.current_stream()
         for _ in range(warmup):
+            if prepare_eager is not None:
+                prepare_eager()
             fn()
-        torch.cuda.synchronize()
+        stream.synchronize()
         dist.barrier()
-
+        stream.synchronize()
         samples_us = []
-        start_ev = torch.cuda.Event(enable_timing=True)
-        end_ev = torch.cuda.Event(enable_timing=True)
         for _ in range(iters):
-            start_ev.record()
+            if prepare_eager is not None:
+                prepare_eager()
+                stream.synchronize()
+            start_ns = perf_counter_ns()
             fn()
-            end_ev.record()
-            end_ev.synchronize()
-            samples_us.append(start_ev.elapsed_time(end_ev) * 1000.0)
+            stream.synchronize()
+            samples_us.append((perf_counter_ns() - start_ns) / 1000)
 
     samples_us.sort()
     local_median = samples_us[len(samples_us) // 2]
@@ -171,16 +211,13 @@ def time_callable(
 def shape_for_size(op: str, payload_bytes: int, elem_size: int, world: int) -> Tuple[int, int]:
     """Return (rows, hidden) per-rank shape matching the requested collective payload."""
     total_elems = payload_bytes // elem_size
-    if op in ("ar", "lossless_ar"):
-        hidden = 4096 if total_elems >= 4096 else max(256, total_elems)
-        rows = max(1, total_elems // hidden)
-        return (rows, hidden)
-    if op == "ag":
-        # payload_bytes is full gathered output; each rank inputs total_elems // world
-        local_elems = total_elems // world
-        hidden = 4096 if local_elems >= 4096 else max(256, local_elems)
-        rows = max(1, local_elems // hidden)
-        return (rows, hidden)
+    if op in ("ar", "lossless_ar", "ag", "lossless_ag"):
+        ranks = world if op in ("ag", "lossless_ag") else 1
+        if payload_bytes <= 0 or payload_bytes % (16 * ranks):
+            raise ValueError(f"{op} requires a positive multiple of {16 * ranks} payload bytes")
+        local = total_elems // ranks
+        hidden = 4096 if local % 4096 == 0 else local
+        return local // hidden, hidden
     if op == "rs":
         # payload_bytes is full input; each rank outputs total_elems // world
         shard_elems = total_elems // world
@@ -197,25 +234,29 @@ def run_op_benchmark(
     args: argparse.Namespace,
     rank: int,
     world: int,
-    rdma: Optional[RdmaRingConfig],
 ) -> List[Dict[str, Any]]:
     elem_size = torch.tensor([], dtype=dtype).element_size()
-    if op in ("ar", "lossless_ar") and dtype == torch.float32:
+    if op.startswith("lossless_") and dtype != torch.bfloat16:
+        if rank == 0:
+            print(f"[skip] {OP_LABELS[op]} requires BF16.", flush=True)
+        return []
+    if op == "ar" and dtype == torch.float32:
         if rank == 0:
             print(f"[skip] {OP_LABELS[op]} only supports bf16/fp16 (got fp32).", flush=True)
         return []
 
-    max_bytes = max(sizes)
-    if op in ("ar", "lossless_ar"):
-        max_numel = max_bytes // elem_size
-    else:
-        max_numel = (max_bytes // elem_size) // world
+    # The CLI reports full collective bytes; AG/RS tune rank-local shard bytes.
+    ranks_per_payload = 1 if op in ("ar", "lossless_ar") else world
+    max_numel = max(sizes) // (elem_size * ranks_per_payload)
 
     cache_path: Optional[str] = None
     if args.tune_cache_dir:
         cache_dir = Path(args.tune_cache_dir)
         cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_path = str(cache_dir / f"{op}_tp{world}_{args.dtype}.json")
+        # AR stores its batch/graph threshold in the envelope. Keep an eager-only
+        # benchmark from reloading a graph-tuned AR envelope for the same shape.
+        suffix = "_eager" if op == "ar" and args.mode == "eager" else ""
+        cache_path = str(cache_dir / f"{op}_tp{world}_{args.dtype}{suffix}.json")
 
     if op == "ar":
         ws = PcieIpcAllReduceWorkspace(
@@ -224,7 +265,6 @@ def run_op_benchmark(
             dtype=dtype,
             tune_cache=cache_path,
             enable_pipeline=not args.disable_pipeline,
-            rdma=rdma,
             enable_codec=args.enable_codec,
         )
     elif op == "ag":
@@ -233,6 +273,8 @@ def run_op_benchmark(
             max_numel=max_numel,
             dtype=dtype,
             tune_cache=cache_path,
+            enable_codec=args.enable_codec,
+            tune_mode=args.mode,
         )
     elif op == "rs":
         ws = PcieIpcReduceScatterWorkspace(
@@ -240,33 +282,49 @@ def run_op_benchmark(
             max_numel=max_numel,
             dtype=dtype,
             tune_cache=cache_path,
+            tune_mode=args.mode,
         )
-    elif op == "lossless_ar":
-        ws = LosslessAllReduceWorkspace(
+    elif op in ("lossless_ar", "lossless_ag"):
+        backend = LosslessAllReduceWorkspace if op == "lossless_ar" else LosslessAllGatherWorkspace
+        ws = backend(
             group=dist.group.WORLD,
             max_numel=max_numel,
-            rdma=rdma,
         )
     else:
         raise ValueError(f"Unknown op: {op}")
 
     rows_out: List[Dict[str, Any]] = []
     try:
-        if args.tune and op != "lossless_ar":
+        if args.tune and op in ("ar", "ag", "rs"):
             if rank == 0:
                 print(f"[{OP_LABELS[op]}] Running 1D envelope autotune...", flush=True)
-            ws.tune(min_bytes=min(sizes), max_bytes=max_bytes)
+            mode_options = {}
+            if op == "ar":
+                mode_options["cudagraph_max_batch"] = 0 if args.mode == "eager" else max_numel
+            ws.tune(
+                min_bytes=min(sizes) // ranks_per_payload,
+                max_bytes=max(sizes) // ranks_per_payload,
+                **mode_options,
+            )
 
         for sz in sizes:
             inp_shape = shape_for_size(op, sz, elem_size, world)
             actual_bytes = (
-                inp_shape[0] * inp_shape[1] * elem_size * (world if op == "ag" else 1)
+                inp_shape[0] * inp_shape[1] * elem_size * (world if op in ("ag", "lossless_ag") else 1)
             )
             inp = make_tensor(inp_shape, dtype, args.distribution, rank)
+            prepare_eager = None
 
             if op in ("ar", "lossless_ar"):
                 out_pcie = torch.empty_like(inp)
-                nccl_buf = inp.clone()
+                if args.mode == "eager":
+                    # torch.distributed.all_reduce updates its input in-place.
+                    # Restore the same buffer outside every sample on both paths.
+                    saved_input = inp.clone()
+                    nccl_buf = inp
+                    prepare_eager = lambda: inp.copy_(saved_input)
+                else:
+                    nccl_buf = inp.clone()
                 if op == "ar":
                     ws.prepare([inp_shape])
                     pcie_fn = lambda: ws.all_reduce(inp, out=out_pcie)
@@ -275,11 +333,12 @@ def run_op_benchmark(
                     ws.all_reduce(inp, out_pcie)
                     pcie_fn = lambda: ws.all_reduce(inp, out_pcie)
                 nccl_fn = lambda: dist.all_reduce(nccl_buf)
-            elif op == "ag":
+            elif op in ("ag", "lossless_ag"):
                 out_shape = (inp_shape[0] * world, inp_shape[1])
                 out_pcie = torch.empty(out_shape, device="cuda", dtype=dtype)
                 out_nccl = torch.empty(out_shape, device="cuda", dtype=dtype)
-                ws.prepare([inp_shape])
+                if op == "ag":
+                    ws.prepare([inp_shape])
                 pcie_fn = lambda: ws.all_gather(inp, out=out_pcie)
                 nccl_fn = lambda: dist.all_gather_into_tensor(out_nccl, inp)
             else:  # rs
@@ -293,33 +352,36 @@ def run_op_benchmark(
             if args.verify:
                 pcie_fn()
                 if op in ("ar", "lossless_ar"):
-                    ref = inp.clone()
+                    # Different SUM trees round differently near cancellation.
+                    ref = inp.to(torch.float32, copy=True)
+                    absolute_sum = ref.abs()
                     dist.all_reduce(ref)
+                    dist.all_reduce(absolute_sum)
+                    assert reduction_matches(out_pcie, ref, absolute_sum, world).item()
+                    del ref, absolute_sum
                 else:
                     nccl_fn()
-                    ref = out_nccl
-                torch.cuda.synchronize()
-                if op == "ag":
-                    torch.testing.assert_close(out_pcie, ref, rtol=0, atol=0)
-                else:
-                    rtol = 2e-2 if dtype == torch.bfloat16 else 5e-3
-                    atol = 2e-2 if dtype == torch.bfloat16 else 5e-3
-                    torch.testing.assert_close(out_pcie, ref, rtol=rtol, atol=atol)
+                    if op in ("ag", "lossless_ag"):
+                        assert torch.equal(out_pcie.view(torch.uint8), out_nccl.view(torch.uint8))
+                    else:
+                        rtol = 2e-2 if dtype == torch.bfloat16 else 5e-3
+                        torch.testing.assert_close(out_pcie, out_nccl, rtol=rtol, atol=rtol)
 
-            nccl_us = time_callable(
-                nccl_fn,
-                mode=args.mode,
-                warmup=args.warmup,
-                iters=args.iters,
-                graph_steps=args.graph_steps,
-            )
-            pcie_us = time_callable(
-                pcie_fn,
-                mode=args.mode,
-                warmup=args.warmup,
-                iters=args.iters,
-                graph_steps=args.graph_steps,
-            )
+            cases = [("nccl", nccl_fn), ("pcie", pcie_fn)]
+            if args.pcie_first:
+                cases.reverse()
+            timings = {
+                name: time_callable(
+                    fn,
+                    mode=args.mode,
+                    warmup=args.warmup,
+                    iters=args.iters,
+                    graph_steps=args.graph_steps,
+                    prepare_eager=prepare_eager,
+                )
+                for name, fn in cases
+            }
+            nccl_us, pcie_us = timings["nccl"], timings["pcie"]
 
             factor = busbw_factor(op, world)
             nccl_algbw = actual_bytes / (nccl_us * 1e-6) / 1e9
@@ -329,7 +391,8 @@ def run_op_benchmark(
             speedup = nccl_us / pcie_us if pcie_us > 0 else 0.0
 
             variant_str = "lossless"
-            if op != "lossless_ar" and hasattr(ws, "tuned_launch_config"):
+            cfg = None
+            if hasattr(ws, "tuned_launch_config"):
                 cfg = ws.tuned_launch_config(inp)
                 if cfg is not None:
                     variant_str = f"v{int(cfg.variant)} b{cfg.blocks} t{cfg.threads}"
@@ -349,6 +412,9 @@ def run_op_benchmark(
                     "config": variant_str,
                 }
             )
+            modes = encoded_piece_counts(op, ws, cfg, inp.device)
+            if modes is not None:
+                rows_out[-1]["encoded_pieces"] = modes
     finally:
         ws.destroy()
 
@@ -447,22 +513,27 @@ def write_svg_plot(results: Dict[str, List[Dict[str, Any]]], meta: Dict[str, Any
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Benchmark pcie-comm collectives vs NCCL.")
-    p.add_argument("--ops", default="ar,ag,rs", help="Comma-separated ops: ar,ag,rs,lossless_ar")
+    p.add_argument("--ops", default="ar,ag,rs", help="Comma-separated ops: ar,ag,rs,lossless_ar,lossless_ag")
     p.add_argument("--dtype", choices=tuple(DTYPE_MAP.keys()), default="bf16")
     p.add_argument("--sizes", default=None, help="Comma-separated sizes, e.g. 8K,32K,128K,1M,8M,64M")
     p.add_argument("--min-bytes", default="8K", help="Minimum payload size (default: 8K)")
     p.add_argument("--max-bytes", default="64M", help="Maximum payload size (default: 64M)")
-    p.add_argument("--mode", choices=("graph", "eager"), default="graph")
+    p.add_argument("--mode", choices=("eager", "graph"), default="eager",
+                   help="Default: eager wall-clock latency. Use graph for CUDA Graph replay.")
+    p.add_argument("--pcie-first", action="store_true",
+                   help="Measure pcie-comm before NCCL at each size (default: NCCL first).")
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--iters", type=int, default=50)
     p.add_argument("--graph-steps", type=int, default=4)
-    p.add_argument("--distribution", choices=("randn", "uniform", "zeros"), default="randn")
+    p.add_argument("--distribution", choices=("randn", "uniform", "zeros", "pooled"), default="randn",
+                   help="Input pattern; pooled uses five finite exponent outliers per 256 BF16 elements.")
     p.add_argument("--tune", action="store_true", help="Run 1D envelope ws.tune() before timing")
     p.add_argument("--tune-cache-dir", default=None, help="Directory to persist/load tune caches")
-    p.add_argument("--enable-codec", action="store_true", help="Enable LOSSLESS_CODEC candidate in AR")
-    p.add_argument("--disable-pipeline", action="store_true", help="Disable TP4/TP8 pipeline candidates")
-    p.add_argument("--rdma-devices", nargs=2, default=None, metavar=("DEV0", "DEV1"), help="Two IB devices for TP8 RDMA ring")
-    p.add_argument("--proxy-cpus", nargs=2, type=int, default=None, metavar=("CPU0", "CPU1"), help="Optional CPU affinity for TP8 RDMA proxies")
+    p.add_argument(
+        "--enable-codec", action=argparse.BooleanOptionalAction, default=None,
+        help="Enable BF16 codec candidates in AllReduce and AllGather",
+    )
+    p.add_argument("--disable-pipeline", action="store_true", help="Disable TP4 butterfly pipeline candidates")
     p.add_argument("--verify", action="store_true", help="Verify numerical correctness against NCCL before timing")
     p.add_argument("--output-md", type=Path, default=None, help="Write Markdown summary table to file")
     p.add_argument("--output-json", type=Path, default=None, help="Write raw JSON results to file")
@@ -471,7 +542,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.distribution == "pooled" and args.dtype != "bf16":
+        parser.error("--distribution pooled requires --dtype bf16")
     if not torch.cuda.is_available():
         raise SystemExit("CUDA GPU required to run benchmarks.")
 
@@ -493,37 +567,45 @@ def main() -> None:
     ops = [o.strip().lower() for o in args.ops.split(",") if o.strip()]
     dtype = DTYPE_MAP[args.dtype]
 
-    rdma: Optional[RdmaRingConfig] = None
-    if args.rdma_devices:
-        cpus = tuple(args.proxy_cpus) if args.proxy_cpus else (-1, -1)
-        rdma = RdmaRingConfig(devices=tuple(args.rdma_devices), proxy_cpus=cpus)
-
     results: Dict[str, List[Dict[str, Any]]] = {}
     try:
         for op in ops:
-            results[op] = run_op_benchmark(op, sizes, dtype, args, rank, world, rdma)
+            results[op] = run_op_benchmark(op, sizes, dtype, args, rank, world)
 
-        if rank == 0:
-            meta = {
-                "world_size": world,
-                "gpu": torch.cuda.get_device_name(),
-                "torch": torch.__version__,
-                "cuda": torch.version.cuda,
-                "dtype": args.dtype,
-                "mode": args.mode,
-                "distribution": args.distribution,
-            }
-            md = format_markdown(results, meta)
-            print("\n" + md, flush=True)
-            if args.output_md:
-                args.output_md.write_text(md, encoding="utf-8")
-            if args.output_json:
-                args.output_json.write_text(
-                    json.dumps({"meta": meta, "results": results}, indent=2),
-                    encoding="utf-8",
-                )
-            if args.output_svg:
-                write_svg_plot(results, meta, args.output_svg)
+        try:
+            if rank == 0:
+                meta = {
+                    "world_size": world,
+                    "gpu": torch.cuda.get_device_name(),
+                    "torch": torch.__version__,
+                    "cuda": torch.version.cuda,
+                    "dtype": args.dtype,
+                    "mode": args.mode,
+                    "warmup": args.warmup,
+                    "iters": args.iters,
+                    "graph_steps": args.graph_steps if args.mode == "graph" else None,
+                    "order": ["pcie", "nccl"] if args.pcie_first else ["nccl", "pcie"],
+                    "timing": (
+                        "host perf_counter_ns around one call through current-stream completion"
+                        if args.mode == "eager"
+                        else "CUDA events around one graph replay divided by calls per graph"
+                    ),
+                    "distribution": args.distribution,
+                }
+                md = format_markdown(results, meta)
+                print("\n" + md, flush=True)
+                if args.output_md:
+                    args.output_md.write_text(md, encoding="utf-8")
+                if args.output_json:
+                    args.output_json.write_text(
+                        json.dumps({"meta": meta, "results": results}, indent=2),
+                        encoding="utf-8",
+                    )
+                if args.output_svg:
+                    write_svg_plot(results, meta, args.output_svg)
+        finally:
+            # Also rendezvous on a rank-zero output error before tearing down NCCL.
+            dist.barrier(device_ids=[local_rank])
     finally:
         dist.destroy_process_group()
 

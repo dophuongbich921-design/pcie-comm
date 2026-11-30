@@ -1,6 +1,6 @@
 """Explicit Copy Engine coverage, independent of which variant wins tuning.
 
-Run with torchrun on 4 or 8 ranks. Eight ranks require ordered 4+4 PCIe islands.
+Run with torchrun on 2, 4 or 8 ranks.
 Uses public explicit-config APIs; it does not change the tuning protocol.
 """
 
@@ -47,13 +47,15 @@ def main():
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl", timeout=timedelta(minutes=5))
     rank, world = dist.get_rank(), dist.get_world_size()
-    if world not in (4, 8):
-        raise ValueError("Copy Engine validation requires 4 or 8 ranks")
+    if world not in (2, 4, 8):
+        raise ValueError("Copy Engine validation requires 2, 4 or 8 ranks")
     args.results.mkdir(parents=True, exist_ok=True)
     records = []
-    sizes = (1024, 262144)
+    # Four 512-KiB pieces per shard, plus a residual pack, exercises the last binary slot.
+    sizes = (1024, 1032, 262144, world * (1 << 20) + 8)
     try:
-        for dtype in (torch.bfloat16, torch.float16):
+        ar_dtypes = (torch.bfloat16, torch.float16) if world >= 4 else ()
+        for dtype in ar_dtypes:
             with PcieIpcAllReduceWorkspace(
                 dist.group.WORLD,
                 max_numel=max(sizes),
@@ -62,7 +64,13 @@ def main():
                 tune_cache=str(args.results / "unused-ar.json"),
             ) as ws:
                 variants = [IpcVariant.COPY_ENGINE_RING]
-                for size in sizes:
+                if world == 4:
+                    variants.append(IpcVariant.COPY_ENGINE_BUTTERFLY)
+                if world == 8:
+                    variants.append(IpcVariant.COPY_ENGINE_ISLAND)
+                if ws.memop_supported:
+                    variants.append(IpcVariant.COPY_ENGINE_RING_MEMOP)
+                for size in (8, *sizes):
                     inp = (
                         torch.arange(size, device="cuda")
                         .remainder(8)
@@ -73,7 +81,10 @@ def main():
                     expected = inp.clone()
                     dist.all_reduce(expected)
                     for variant in variants:
-                        for pieces in (1, 2, 4):
+                        depths = (1, 2, 4)
+                        if variant == IpcVariant.COPY_ENGINE_BUTTERFLY:
+                            depths = (1, 2)
+                        for pieces in depths:
                             config = IpcLaunchConfig(pieces, 256, variant)
                             check(ws.all_reduce, inp, expected, config)
                             ws.rebind_stream()
@@ -89,42 +100,40 @@ def main():
                                 }
                             )
                 print(f"rank={rank} Copy Engine AR {dtype}: passed", flush=True)
-        if world == 8:
-            for dtype in (torch.bfloat16, torch.float16, torch.float32):
-                with PcieIpcAllGatherWorkspace(
-                    dist.group.WORLD,
-                    max_numel=max(sizes),
-                    dtype=dtype,
-                    max_blocks=4,
-                    tune_cache=str(args.results / "unused-ag.json"),
-                ) as ws:
-                    assert ws.ordered_4plus4
-                    config = PcieIpcAllGatherLaunchConfig(
-                        1, 32, PcieIpcAllGatherVariant.COPY_ENGINE
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            with PcieIpcAllGatherWorkspace(
+                dist.group.WORLD,
+                max_numel=max(sizes),
+                dtype=dtype,
+                max_blocks=4,
+                tune_cache=str(args.results / "unused-ag.json"),
+            ) as ws:
+                config = PcieIpcAllGatherLaunchConfig(
+                    1, 32, PcieIpcAllGatherVariant.COPY_ENGINE
+                )
+                for size in sizes:
+                    inp = (
+                        torch.arange(size, device="cuda")
+                        .remainder(8)
+                        .add(rank)
+                        .to(dtype)
+                        .reshape(1, size)
                     )
-                    for size in sizes:
-                        inp = (
-                            torch.arange(size, device="cuda")
-                            .remainder(8)
-                            .add(rank)
-                            .to(dtype)
-                            .reshape(1, size)
-                        )
-                        expected = torch.empty(world, size, dtype=dtype, device="cuda")
-                        dist.all_gather_into_tensor(expected, inp)
-                        check(ws.all_gather, inp, expected, config)
-                        ws.rebind_stream()
-                        records.append(
-                            {
-                                "op": "all_gather",
-                                "dtype": str(dtype),
-                                "numel": size,
-                                "variant": "COPY_ENGINE",
-                                "correct": True,
-                                "graph_replays": 10,
-                            }
-                        )
-                print(f"rank={rank} Copy Engine AG {dtype}: passed", flush=True)
+                    expected = torch.empty(world, size, dtype=dtype, device="cuda")
+                    dist.all_gather_into_tensor(expected, inp)
+                    check(ws.all_gather, inp, expected, config)
+                    ws.rebind_stream()
+                    records.append(
+                        {
+                            "op": "all_gather",
+                            "dtype": str(dtype),
+                            "numel": size,
+                            "variant": "COPY_ENGINE",
+                            "correct": True,
+                            "graph_replays": 10,
+                        }
+                    )
+            print(f"rank={rank} Copy Engine AG {dtype}: passed", flush=True)
         report = {
             "rank": rank,
             "uid": os.getuid(),
