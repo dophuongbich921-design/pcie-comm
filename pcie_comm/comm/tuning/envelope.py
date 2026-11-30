@@ -136,6 +136,9 @@ class CompiledEnvelope:
         is_launchable: Optional[Callable[[Tactic], bool]] = None,
     ) -> Optional[Tactic]:
         """Return the fastest launchable tactic for ``payload_bytes``."""
+        # Payload bytes -> binary search for interval -> first aligned, launchable choice.
+        # An interval can retain a slower candidate for sizes that miss the fastest
+        # candidate's alignment requirement.
         if not self.intervals or payload_bytes <= 0:
             return None
         bounds = [iv.max_bytes for iv in self.intervals]

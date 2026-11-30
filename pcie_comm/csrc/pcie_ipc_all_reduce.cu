@@ -31,7 +31,7 @@ using fptr_t = int64_t;
 static_assert(sizeof(void*) == sizeof(fptr_t));
 
 // Local eligibility sizes this rank's optional region; the group still decides
-// whether the SM120 protocol may be enabled.
+// whether the SM80+ MemOp protocol may be enabled.
 bool pcie_ipc_memop_supported();
 
 namespace {
@@ -60,6 +60,11 @@ struct PcieIpcHandle {
 
 // One dtype arm for both data planes, so the switch below does not have to be
 // written twice as the second one grows.
+// Raw AllReduce dispatch uses stable variant IDs.
+//   v0..3 -> TP2/4/8 SM dispatch in pcie_ipc_all_reduce.cuh
+//   v4..6 -> flat, island, or flat with memops in pcie_ipc_ce_ring.cuh
+// Python dispatches the TP4 butterfly and BF16 codec to separate workspaces
+// with their own staging buffers and signals.
 template <typename T>
 cudaError_t dispatch_one(const PcieIpcHandle* h, const T* in, T* out, int64_t numel, int blocks,
                          int threads, ipc::Variant algo, bool use_pdl, cudaStream_t stream) {
@@ -213,20 +218,18 @@ fptr_t pcie_ipc_init(Array<fptr_t> ipc_ptrs, int64_t rank, int64_t max_numel, in
 
 // Query before group agreement; a rank-local decision must never select a wire protocol.
 bool pcie_ipc_memop_supported() {
-  int ordinal = 0, major = 0, minor = 0;
+  int ordinal = 0, major = 0;
   CUdevice device;
   if (cudaGetDevice(&ordinal) != cudaSuccess || cuDeviceGet(&device, ordinal) != CUDA_SUCCESS) {
     return false;
   }
   if (cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device) !=
-          CUDA_SUCCESS ||
-      cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device) !=
-          CUDA_SUCCESS) {
+      CUDA_SUCCESS) {
     return false;
   }
   // cuStreamWriteValue32 uses the v2 API, whose 32-bit writes are available by
   // default. The deprecated v1 capability can be disabled independently.
-  return major == 12 && minor == 0;
+  return major >= 8;
 }
 
 // Called once after communicator-wide capability agreement and before any launch.
@@ -235,7 +238,7 @@ void pcie_ipc_set_memop_enabled(fptr_t handle, bool enabled) {
   TVM_FFI_ICHECK(!h->launched && !h->memop_configured)
       << "memory-operation protocol must be configured once before the first launch";
   TVM_FFI_ICHECK(!enabled || (h->ce.binary_flags[h->rank] != nullptr && pcie_ipc_memop_supported()))
-      << "memory-operation protocol requires SM120 and stream memory operation support";
+      << "memory-operation protocol requires SM80+ and stream memory operation support";
   h->ce.memop_enabled = enabled;
   h->memop_configured = true;
 }
@@ -324,14 +327,6 @@ void pcie_ipc_all_reduce(fptr_t handle, TensorView inp, TensorView out, int64_t 
     TVM_FFI_ICHECK(blocks >= 1 && blocks <= ipc::kCeMaxPieces)
         << "the copy-engine ring reads `blocks` as its sub-chunk depth, which "
         << "must be in [1, " << ipc::kCeMaxPieces << "], got " << blocks;
-    const int64_t pack_elems = 16 / h->elem_size;
-    const int64_t shards =
-        algo == ipc::Variant::kCopyEngineIsland ? 4 : static_cast<int64_t>(h->world_size);
-    const int64_t shard_div = shards * pack_elems;
-    TVM_FFI_ICHECK_EQ(numel % shard_div, 0)
-        << "the copy-engine ring splits the payload into " << shards
-        << " shards of whole 16-byte packs, so numel must be divisible by " << shard_div << ", got "
-        << numel;
     // The ring reads inp[recv_chunk] at every reduce step while writing
     // out[recv_chunk], and re-reads out[send_chunk] at the next step. In-place
     // may happen to work, which is the worst state to leave it in.

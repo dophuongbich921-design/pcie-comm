@@ -108,12 +108,11 @@ enum class Variant : int {
   // below -- see the guard at the top of that function.
   kCopyEngineRing = 4,
   kCopyEngineIsland = 5,     // 4+4 decomposition; world_size 8 and rootcplx only
-  kCopyEngineRingMemop = 6,  // SM120 single-piece ring with CE publication
-  kCopyEngineButterfly = 7,  // H20 TP4; process-shared flags, separate pipeline module
-  kCopyEngineRdmaRing = 8,   // H19 TP8 4+4 CE/GDR; optional verbs module
+  kCopyEngineRingMemop = 6,  // SM80+ ring with per-piece CE publication
+  kCopyEngineButterfly = 7,  // TP4 butterfly with per-piece GPU flags
 };
 
-constexpr int kVariantCount = 9;
+constexpr int kVariantCount = 8;
 
 // Which staging area a kernel uses. The kernels come in two protocol families
 // and a region may hold only one of them.
@@ -128,8 +127,7 @@ constexpr int kVariantCount = 9;
 // immediately: wrong output, not a hang. The epoch double buffer does not
 // substitute for this -- it guarantees the other half is quiescent, not clean.
 //
-// At world_size 8 that puts the two topology kernels in kBlock and both
-// sentinel kernels in kPack.
+// TP4 v0/v1 and TP8 v0/v3 use kPack; the barrier kernels use kBlock.
 enum class ScratchRegion : int { kBlock = 0, kPack = 1 };
 
 template <typename T, int N>
@@ -408,7 +406,8 @@ __device__ __forceinline__ typename PackTraits<T>::Pack load_pack_volatile(
   auto const* addr = reinterpret_cast<uint4 const*>(base + idx);
   asm volatile("ld.volatile.global.v4.b32 {%0, %1, %2, %3}, [%4];"
                : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w)
-               : "l"(addr));
+               : "l"(addr)
+               : "memory");
   return *reinterpret_cast<typename PackTraits<T>::Pack*>(&raw);
 }
 
@@ -418,7 +417,8 @@ __device__ __forceinline__ void store_pack_volatile(typename PackTraits<T>::Pack
   uint4 raw = *reinterpret_cast<uint4*>(&value);
   auto* addr = reinterpret_cast<uint4*>(base + idx);
   asm volatile("st.volatile.global.v4.b32 [%4], {%0, %1, %2, %3};" ::"r"(raw.x), "r"(raw.y),
-               "r"(raw.z), "r"(raw.w), "l"(addr));
+               "r"(raw.z), "r"(raw.w), "l"(addr)
+               : "memory");
 }
 
 template <typename T>
@@ -427,16 +427,6 @@ __device__ __forceinline__ void clear_pos_zero_pack(typename PackTraits<T>::Pack
   for (int i = 0; i < PackTraits<T>::kPackElems; ++i) {
     clear_pos_zero(pack.data[i]);
   }
-}
-
-template <typename T>
-__device__ __forceinline__ bool has_pos_zero_pack(typename PackTraits<T>::Pack const& pack) {
-  bool has_zero = false;
-#pragma unroll
-  for (int i = 0; i < PackTraits<T>::kPackElems; ++i) {
-    has_zero |= is_pos_zero(pack.data[i]);
-  }
-  return has_zero;
 }
 
 template <typename T>
@@ -491,6 +481,93 @@ __device__ __forceinline__ void store_u4_volatile(uint4* base, int idx, uint4 va
   auto* addr = base + idx;
   asm volatile("st.volatile.global.v4.b32 [%4], {%0, %1, %2, %3};" ::"r"(value.x), "r"(value.y),
                "r"(value.z), "r"(value.w), "l"(addr));
+}
+
+// Only the caller's input uses the read-only cache. IPC scratch can change
+// while a kernel is running and must use the volatile vector accessors.
+template <typename T>
+__device__ __forceinline__ typename PackTraits<T>::Pack load_input_pack(
+    typename PackTraits<T>::Pack const* base, int idx) {
+  uint4 raw;
+  asm("ld.global.nc.v4.b32 {%0, %1, %2, %3}, [%4];"
+      : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w)
+      : "l"(base + idx));
+  return *reinterpret_cast<typename PackTraits<T>::Pack*>(&raw);
+}
+
+template <typename T>
+__device__ __forceinline__ typename PackTraits<T>::Pack sentinel_pack(
+    typename PackTraits<T>::Pack value) {
+  if constexpr (std::is_same_v<T, half> || std::is_same_v<T, nv_bfloat16>) {
+    uint4 raw = clear_pos_zero_u4_16(*reinterpret_cast<const uint4*>(&value));
+    return *reinterpret_cast<typename PackTraits<T>::Pack*>(&raw);
+  } else {
+    clear_pos_zero_pack<T>(value);
+    return value;
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ bool has_pos_zero_pack(typename PackTraits<T>::Pack const& pack) {
+  if constexpr (std::is_same_v<T, half> || std::is_same_v<T, nv_bfloat16>)
+    return has_pos_zero_u4_16(*reinterpret_cast<const uint4*>(&pack));
+  bool has_zero = false;
+#pragma unroll
+  for (int i = 0; i < PackTraits<T>::kPackElems; ++i) {
+    has_zero |= is_pos_zero(pack.data[i]);
+  }
+  return has_zero;
+}
+
+template <typename T>
+__device__ __forceinline__ typename PackTraits<T>::Pack wait_sentinel_pack(
+    typename PackTraits<T>::Pack const* buffer, int offset) {
+  while (true) {
+    auto value = load_pack_volatile<T>(buffer, offset);
+    if (!has_pos_zero_pack<T>(value))
+      return value;
+  }
+}
+
+// Preserve rank order and the existing signed-zero arithmetic. The local
+// contribution is normalized once in registers and never occupies an IPC slot.
+template <typename T, int Peers>
+__device__ __forceinline__ void read_contributions(typename PackTraits<T>::Pack (&values)[Peers],
+                                                   typename PackTraits<T>::Pack own,
+                                                   const typename PackTraits<T>::Pack* buffer,
+                                                   int offset, int rank_stride, int local_rank) {
+  static_assert(Peers == 4 || Peers == 8);
+  using Pack = typename PackTraits<T>::Pack;
+  const Pack* slots[Peers - 1];
+  Pack remote[Peers - 1];
+#pragma unroll
+  for (int i = 0; i < Peers - 1; ++i) {
+    const int peer = i + (i >= local_rank);
+    slots[i] = buffer + offset + peer * rank_stride;
+  }
+
+  // Issue all independent loads before inspecting any sentinel.
+  bool waiting;
+  do {
+#pragma unroll
+    for (int i = 0; i < Peers - 1; ++i)
+      remote[i] = load_pack_volatile<T>(slots[i], 0);
+    waiting = false;
+#pragma unroll
+    for (int i = 0; i < Peers - 1; ++i)
+      waiting |= has_pos_zero_pack<T>(remote[i]);
+  } while (waiting);
+
+  // Keep the reduction in rank order, independent of the local rank.
+#pragma unroll
+  for (int peer = 0; peer < Peers; ++peer) {
+    if (peer == local_rank)
+      values[peer] = own;
+    else if (peer < local_rank)
+      values[peer] = remote[peer];
+    else
+      values[peer] = remote[peer - 1];
+  }
 }
 
 __device__ __forceinline__ int phase_offset(int phase, int block, int peer, int max_blocks,
@@ -610,6 +687,9 @@ __device__ __forceinline__ int advance_scratch_epoch(int32_t* state, int32_t* pe
   return load_volatile_i32(per_block_slot) & 1;
 #else
   (void)per_block_slot;
+  // All CTAs read the bank -> last arrival flips the epoch -> next call uses the other bank.
+  // Tuning can change the CTA count between calls. A per-CTA epoch can leave a newly
+  // active CTA pointing at the old bank.
   const int epoch = load_volatile_i32(state) & 1;
   // Every thread must have read before this block announces its arrival.
   __syncthreads();
@@ -634,11 +714,9 @@ __device__ __forceinline__ int advance_scratch_epoch(int32_t* state, int32_t* pe
 __device__ __forceinline__ void block_barrier(uint64_t const* signal_ptrs, int rank, int world_size,
                                               int max_blocks, int phase, int flag) {
   // Publishing a signal means "this CTA's writes for the previous stage are
-  // done", so every thread must have finished them before the signalling
-  // threads announce it. The call sites use __threadfence_system(), which
-  // orders only the *calling* thread's accesses -- it does not wait for the
-  // rest of the CTA, and cannot help at all where the previous stage was a load
-  // loop. Only a CTA barrier establishes that.
+  // done". The entry CTA barrier orders each producer before the signal
+  // threads' system releases. The exit CTA barrier orders their matching
+  // acquires before any consumer starts reading.
 #if !PCIE_COMM_PCIE_IPC_DEBUG_NO_BARRIER_ENTRY_SYNC
   __syncthreads();
 #endif
@@ -870,6 +948,12 @@ struct IpcTp2RemotePushData {
   int rank;
 };
 
+// TP2 UNSTAGED and STAGED share the same pair of inboxes. P and Q are 16-byte
+// packs sent and received by one thread.
+//   UNSTAGED   send P0, P1, ... -> receive Q0, Q1, ... and add the local packs
+//   STAGED     send P0 -> receive Q0 and add -> send P1 -> receive Q1 and add -> ...
+// The +0 bit pattern marks an empty element. Encode input +0 as -0 on send so the
+// peer can detect a complete pack, sum it, and clear the slot for reuse.
 template <typename T, bool Stream, bool UsePdl>
 __global__ __launch_bounds__(1024, 1) void ipc_tp2_remote_push_kernel(
     const IpcTp2RemotePushData<T> __grid_constant__ params) {
@@ -1003,6 +1087,12 @@ __device__ __forceinline__ int rsag_owner_for_pack(int idx, int part) {
 // phase_offset), so phase 1 is no longer needed for alias avoidance.
 constexpr int kRingRsPhase0 = 1;
 
+// TP4 STAGED_RING. Rj owns chunk Cj. Follow R0 through the three direct-write passes.
+//   scatter    C1 -> R1, then C2 -> R2, then C3 -> R3
+//   gather     sum(C0) -> R1, then R2, then R3
+// Each barrier pairs equal CTA indices across ranks. The reader must use the
+// sender's chunk-relative stride. If the chunk starts mid-CTA, indexing from
+// the start of the tensor can select data that another CTA has yet to publish.
 template <typename T, int WorldSize, bool UsePdl>
 __global__ __launch_bounds__(1024, 1) void ipc_rsag_ring_push_param_kernel(
     const PushOneshotParamData<T> __grid_constant__ params) {
@@ -1028,175 +1118,47 @@ __global__ __launch_bounds__(1024, 1) void ipc_rsag_ring_push_param_kernel(
   int my_end = (params.rank == WorldSize - 1) ? params.num_packs : my_start + part;
   int my_slot = stage_offset + params.rank * params.rank_stride_packs;
 
-  if constexpr (std::is_same_v<T, half> || std::is_same_v<T, nv_bfloat16>) {
-    uint4 const* input = reinterpret_cast<uint4 const*>(params.input);
-    auto* local_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[params.rank]);
-    uint4 reset = {0u, 0u, 0u, 0u};
+  const auto* input = reinterpret_cast<const Pack*>(params.input);
+  auto* output = reinterpret_cast<Pack*>(params.output);
+  auto* local_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[params.rank]);
 
-    // Reduce-scatter, own chunk: stays on this GPU, so it costs no fabric time
-    // and does not need a pass of its own.
-    for (int idx = my_start + tid; idx < my_end; idx += stride) {
-      store_u4_volatile(local_buffer, my_slot + idx, clear_pos_zero_u4_16(input[idx]));
-    }
-
-    // Reduce-scatter, staged: one destination per pass.
-    for (int p = 0; p < WorldSize - 1; ++p) {
-      int target = (params.rank + 1 + p) % WorldSize;
-      int t_start = target * part;
-      int t_end = (target == WorldSize - 1) ? params.num_packs : t_start + part;
-      auto* target_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[target]);
-      for (int idx = t_start + tid; idx < t_end; idx += stride) {
-        store_u4_volatile(target_buffer, my_slot + idx, clear_pos_zero_u4_16(input[idx]));
-      }
-      block_barrier(params.signal_ptrs, params.rank, WorldSize, params.max_blocks,
-                    kRingRsPhase0 + p, flag);
-    }
-
-    // Owner reduce: every contribution is now in this rank's own buffer, so
-    // this phase touches local memory only. The reduced value is stashed back
-    // into this rank's own slot for the all-gather passes to re-read.
-    for (int idx = my_start + tid; idx < my_end; idx += stride) {
-      uint4 values[WorldSize];
-      while (true) {
-        bool waiting = false;
+  for (int p = 0; p < WorldSize - 1; ++p) {
+    const int target = (params.rank + 1 + p) % WorldSize;
+    const int start = target * part;
+    const int end = target == WorldSize - 1 ? params.num_packs : start + part;
+    auto* dest = reinterpret_cast<Pack*>(params.tmp_ptrs[target]);
+    for (int idx = start + tid; idx < end; idx += stride)
+      store_pack_volatile<T>(dest, my_slot + idx, load_input_pack<T>(input, idx));
+    block_barrier(params.signal_ptrs, params.rank, WorldSize, params.max_blocks, kRingRsPhase0 + p,
+                  flag);
+  }
+  for (int idx = my_start + tid; idx < my_end; idx += stride) {
+    Pack values[WorldSize];
 #pragma unroll
-        for (int peer = 0; peer < WorldSize; ++peer) {
-          int offset = stage_offset + peer * params.rank_stride_packs + idx;
-          values[peer] = load_u4_volatile(local_buffer, offset);
-          waiting |= has_pos_zero_u4_16(values[peer]);
-        }
-        if (!waiting) {
-          break;
-        }
-      }
-      uint4 acc = values[0];
-#pragma unroll
-      for (int peer = 1; peer < WorldSize; ++peer) {
-        acc = packed_add_u4<T>(acc, values[peer]);
-      }
-      reinterpret_cast<uint4*>(params.output)[idx] = acc;
-#pragma unroll
-      for (int peer = 0; peer < WorldSize; ++peer) {
-        if (peer != params.rank) {
-          store_u4_volatile(local_buffer, stage_offset + peer * params.rank_stride_packs + idx,
-                            reset);
-        }
-      }
-      store_u4_volatile(local_buffer, my_slot + idx, clear_pos_zero_u4_16(acc));
+    for (int peer = 0; peer < WorldSize; ++peer) {
+      values[peer] = peer == params.rank
+                         ? load_input_pack<T>(input, idx)
+                         : load_pack_volatile<T>(
+                               local_buffer, stage_offset + peer * params.rank_stride_packs + idx);
     }
+    output[idx] = reduce_loaded_packs<T, WorldSize>(values);
+  }
 
-    // All-gather, staged: same permutation schedule as the reduce-scatter.
-    for (int p = 0; p < WorldSize - 1; ++p) {
-      int target = (params.rank + 1 + p) % WorldSize;
-      auto* target_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[target]);
-      for (int idx = my_start + tid; idx < my_end; idx += stride) {
-        store_u4_volatile(target_buffer, my_slot + idx,
-                          load_u4_volatile(local_buffer, my_slot + idx));
-      }
-      block_barrier(params.signal_ptrs, params.rank, WorldSize, params.max_blocks, WorldSize + p,
-                    flag);
-    }
-
-    // Consume the chunks owned by others, then clear this rank's own slot so
-    // the sentinel state is clean for the epoch that reuses it.
-    for (int idx = tid; idx < params.num_packs; idx += stride) {
-      int owner = rsag_owner_for_pack<WorldSize>(idx, part);
-      if (owner == params.rank) {
-        continue;
-      }
-      int offset = stage_offset + owner * params.rank_stride_packs + idx;
-      uint4 value;
-      while (true) {
-        value = load_u4_volatile(local_buffer, offset);
-        if (!has_pos_zero_u4_16(value)) {
-          break;
-        }
-      }
-      reinterpret_cast<uint4*>(params.output)[idx] = value;
-      store_u4_volatile(local_buffer, offset, reset);
-    }
-    for (int idx = my_start + tid; idx < my_end; idx += stride) {
-      store_u4_volatile(local_buffer, my_slot + idx, reset);
-    }
-  } else {
-    Pack const* input = reinterpret_cast<Pack const*>(params.input);
-    auto* local_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[params.rank]);
-    Pack reset = zero_pack<T>();
-
-    for (int idx = my_start + tid; idx < my_end; idx += stride) {
-      Pack value = input[idx];
-      clear_pos_zero_pack<T>(value);
-      store_pack_volatile<T>(local_buffer, my_slot + idx, value);
-    }
-    for (int p = 0; p < WorldSize - 1; ++p) {
-      int target = (params.rank + 1 + p) % WorldSize;
-      int t_start = target * part;
-      int t_end = (target == WorldSize - 1) ? params.num_packs : t_start + part;
-      auto* target_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[target]);
-      for (int idx = t_start + tid; idx < t_end; idx += stride) {
-        Pack value = input[idx];
-        clear_pos_zero_pack<T>(value);
-        store_pack_volatile<T>(target_buffer, my_slot + idx, value);
-      }
-      block_barrier(params.signal_ptrs, params.rank, WorldSize, params.max_blocks,
-                    kRingRsPhase0 + p, flag);
-    }
-    for (int idx = my_start + tid; idx < my_end; idx += stride) {
-      Pack values[WorldSize];
-      while (true) {
-        bool waiting = false;
-#pragma unroll
-        for (int peer = 0; peer < WorldSize; ++peer) {
-          int offset = stage_offset + peer * params.rank_stride_packs + idx;
-          values[peer] = load_pack_volatile<T>(local_buffer, offset);
-          waiting |= has_pos_zero_pack<T>(values[peer]);
-        }
-        if (!waiting) {
-          break;
-        }
-      }
-      Pack acc = reduce_loaded_packs<T, WorldSize>(values);
-      reinterpret_cast<Pack*>(params.output)[idx] = acc;
-#pragma unroll
-      for (int peer = 0; peer < WorldSize; ++peer) {
-        if (peer != params.rank) {
-          store_pack_volatile<T>(local_buffer, stage_offset + peer * params.rank_stride_packs + idx,
-                                 reset);
-        }
-      }
-      Pack publish = acc;
-      clear_pos_zero_pack<T>(publish);
-      store_pack_volatile<T>(local_buffer, my_slot + idx, publish);
-    }
-    for (int p = 0; p < WorldSize - 1; ++p) {
-      int target = (params.rank + 1 + p) % WorldSize;
-      auto* target_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[target]);
-      for (int idx = my_start + tid; idx < my_end; idx += stride) {
-        store_pack_volatile<T>(target_buffer, my_slot + idx,
-                               load_pack_volatile<T>(local_buffer, my_slot + idx));
-      }
-      block_barrier(params.signal_ptrs, params.rank, WorldSize, params.max_blocks, WorldSize + p,
-                    flag);
-    }
-    for (int idx = tid; idx < params.num_packs; idx += stride) {
-      int owner = rsag_owner_for_pack<WorldSize>(idx, part);
-      if (owner == params.rank) {
-        continue;
-      }
-      int offset = stage_offset + owner * params.rank_stride_packs + idx;
-      Pack value;
-      while (true) {
-        value = load_pack_volatile<T>(local_buffer, offset);
-        if (!has_pos_zero_pack<T>(value)) {
-          break;
-        }
-      }
-      reinterpret_cast<Pack*>(params.output)[idx] = value;
-      store_pack_volatile<T>(local_buffer, offset, reset);
-    }
-    for (int idx = my_start + tid; idx < my_end; idx += stride) {
-      store_pack_volatile<T>(local_buffer, my_slot + idx, reset);
-    }
+  for (int p = 0; p < WorldSize - 1; ++p) {
+    const int target = (params.rank + 1 + p) % WorldSize;
+    auto* dest = reinterpret_cast<Pack*>(params.tmp_ptrs[target]);
+    for (int idx = my_start + tid; idx < my_end; idx += stride)
+      store_pack_volatile<T>(dest, my_slot + idx, output[idx]);
+    block_barrier(params.signal_ptrs, params.rank, WorldSize, params.max_blocks, WorldSize + p,
+                  flag);
+    // The barrier orders matching CTA indices across ranks. Use the sender's
+    // chunk-relative grid stride even when the chunk starts mid-CTA.
+    const int owner = (params.rank + WorldSize - 1 - p) % WorldSize;
+    const int start = owner * part;
+    const int end = owner == WorldSize - 1 ? params.num_packs : start + part;
+    const int slot = stage_offset + owner * params.rank_stride_packs;
+    for (int idx = start + tid; idx < end; idx += stride)
+      output[idx] = load_pack_volatile<T>(local_buffer, slot + idx);
   }
 
   if (threadIdx.x == 0) {
@@ -1206,6 +1168,11 @@ __global__ __launch_bounds__(1024, 1) void ipc_rsag_ring_push_param_kernel(
   pdl_grid_release_const<UsePdl>();
 }
 
+// TP4 STAGED and TP8 FLAT_STAGED. R1 alone reduces chunk C1.
+//   C1 from each rank -> R1's per-source slots -> sum(C1) -> output[C1] on every rank
+// R1 reads its own contribution from input. The last owner also takes any
+// remainder, including all packs when there are fewer packs than ranks.
+// Senders and pollers must use the same ownership rule.
 template <typename T, int WorldSize, bool UsePdl>
 __global__ __launch_bounds__(1024, 1) void ipc_rsag_push_param_kernel(
     const PushOneshotParamData<T> __grid_constant__ params) {
@@ -1220,136 +1187,56 @@ __global__ __launch_bounds__(1024, 1) void ipc_rsag_push_param_kernel(
   int stride = gridDim.x * blockDim.x;
   int part = params.num_packs / WorldSize;
 
-  if constexpr (std::is_same_v<T, half> || std::is_same_v<T, nv_bfloat16>) {
-    uint4 const* input = reinterpret_cast<uint4 const*>(params.input);
-    uint4 reset = {0u, 0u, 0u, 0u};
+  const auto* input = reinterpret_cast<const Pack*>(params.input);
+  auto* output = reinterpret_cast<Pack*>(params.output);
+  auto* local_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[params.rank]);
+  const int my_slot = stage_offset + params.rank * params.rank_stride_packs;
+  const Pack reset = zero_pack<T>();
 
-    for (int idx = tid; idx < params.num_packs; idx += stride) {
-      int owner = rsag_owner_for_pack<WorldSize>(idx, part);
-      auto* owner_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[owner]);
-      int offset = stage_offset + params.rank * params.rank_stride_packs + idx;
-      uint4 value = clear_pos_zero_u4_16(input[idx]);
-      store_u4_volatile(owner_buffer, offset, value);
+  for (int idx = tid; idx < params.num_packs; idx += stride) {
+    int owner = rsag_owner_for_pack<WorldSize>(idx, part);
+    if (owner != params.rank) {
+      auto* dest = reinterpret_cast<Pack*>(params.tmp_ptrs[owner]);
+      store_pack_volatile<T>(dest, my_slot + idx, sentinel_pack<T>(load_input_pack<T>(input, idx)));
     }
+  }
 
-    int start = params.rank * part;
-    int end = (params.rank == WorldSize - 1) ? params.num_packs : start + part;
-    auto* local_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[params.rank]);
-    for (int idx = start + tid; idx < end; idx += stride) {
-      uint4 values[WorldSize];
-      while (true) {
-        bool waiting = false;
+  const int start = params.rank * part;
+  const int end = params.rank == WorldSize - 1 ? params.num_packs : start + part;
+  for (int idx = start + tid; idx < end; idx += stride) {
+    Pack values[WorldSize];
+    read_contributions<T>(values, sentinel_pack<T>(load_input_pack<T>(input, idx)), local_buffer,
+                          stage_offset + idx, params.rank_stride_packs, params.rank);
+    const Pack sum = reduce_loaded_packs<T, WorldSize>(values);
+    output[idx] = sum;
+    const Pack publish = sentinel_pack<T>(sum);
 #pragma unroll
-        for (int peer = 0; peer < WorldSize; ++peer) {
-          int offset = stage_offset + peer * params.rank_stride_packs + idx;
-          values[peer] = load_u4_volatile(local_buffer, offset);
-          waiting |= has_pos_zero_u4_16(values[peer]);
-        }
-        if (!waiting) {
-          break;
-        }
-      }
-      uint4 acc = values[0];
-#pragma unroll
-      for (int peer = 1; peer < WorldSize; ++peer) {
-        acc = packed_add_u4<T>(acc, values[peer]);
-      }
-      reinterpret_cast<uint4*>(params.output)[idx] = acc;
-      uint4 publish = clear_pos_zero_u4_16(acc);
-#pragma unroll
-      for (int peer = 0; peer < WorldSize; ++peer) {
-        int offset = stage_offset + peer * params.rank_stride_packs + idx;
-        store_u4_volatile(local_buffer, offset, reset);
-        if (peer != params.rank) {
-          auto* peer_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[peer]);
-          int final_offset = stage_offset + params.rank * params.rank_stride_packs + idx;
-          store_u4_volatile(peer_buffer, final_offset, publish);
-        }
-      }
-    }
-
-    for (int idx = tid; idx < params.num_packs; idx += stride) {
-      int owner = rsag_owner_for_pack<WorldSize>(idx, part);
-      if (owner == params.rank) {
+    for (int peer = 0; peer < WorldSize; ++peer) {
+      if (peer == params.rank)
         continue;
-      }
+      store_pack_volatile<T>(local_buffer, stage_offset + peer * params.rank_stride_packs + idx,
+                             reset);
+      auto* dest = reinterpret_cast<Pack*>(params.tmp_ptrs[peer]);
+      store_pack_volatile<T>(dest, my_slot + idx, publish);
+    }
+  }
+  for (int idx = tid; idx < params.num_packs; idx += stride) {
+    int owner = rsag_owner_for_pack<WorldSize>(idx, part);
+    if (owner != params.rank) {
       int offset = stage_offset + owner * params.rank_stride_packs + idx;
-      uint4 value;
-      while (true) {
-        value = load_u4_volatile(local_buffer, offset);
-        if (!has_pos_zero_u4_16(value)) {
-          break;
-        }
-      }
-      reinterpret_cast<uint4*>(params.output)[idx] = value;
-      store_u4_volatile(local_buffer, offset, reset);
-    }
-  } else {
-    Pack const* input = reinterpret_cast<Pack const*>(params.input);
-    Pack reset = zero_pack<T>();
-
-    for (int idx = tid; idx < params.num_packs; idx += stride) {
-      int owner = rsag_owner_for_pack<WorldSize>(idx, part);
-      auto* owner_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[owner]);
-      int offset = stage_offset + params.rank * params.rank_stride_packs + idx;
-      Pack value = input[idx];
-      clear_pos_zero_pack<T>(value);
-      store_pack_volatile<T>(owner_buffer, offset, value);
-    }
-
-    int start = params.rank * part;
-    int end = (params.rank == WorldSize - 1) ? params.num_packs : start + part;
-    auto* local_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[params.rank]);
-    for (int idx = start + tid; idx < end; idx += stride) {
-      Pack values[WorldSize];
-      while (true) {
-        bool waiting = false;
-#pragma unroll
-        for (int peer = 0; peer < WorldSize; ++peer) {
-          int offset = stage_offset + peer * params.rank_stride_packs + idx;
-          values[peer] = load_pack_volatile<T>(local_buffer, offset);
-          waiting |= has_pos_zero_pack<T>(values[peer]);
-        }
-        if (!waiting) {
-          break;
-        }
-      }
-      Pack acc = reduce_loaded_packs<T, WorldSize>(values);
-      reinterpret_cast<Pack*>(params.output)[idx] = acc;
-      Pack publish = acc;
-      clear_pos_zero_pack<T>(publish);
-#pragma unroll
-      for (int peer = 0; peer < WorldSize; ++peer) {
-        int offset = stage_offset + peer * params.rank_stride_packs + idx;
-        store_pack_volatile<T>(local_buffer, offset, reset);
-        if (peer != params.rank) {
-          auto* peer_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[peer]);
-          int final_offset = stage_offset + params.rank * params.rank_stride_packs + idx;
-          store_pack_volatile<T>(peer_buffer, final_offset, publish);
-        }
-      }
-    }
-
-    for (int idx = tid; idx < params.num_packs; idx += stride) {
-      int owner = rsag_owner_for_pack<WorldSize>(idx, part);
-      if (owner == params.rank) {
-        continue;
-      }
-      int offset = stage_offset + owner * params.rank_stride_packs + idx;
-      Pack value;
-      while (true) {
-        value = load_pack_volatile<T>(local_buffer, offset);
-        if (!has_pos_zero_pack<T>(value)) {
-          break;
-        }
-      }
-      reinterpret_cast<Pack*>(params.output)[idx] = value;
+      output[idx] = wait_sentinel_pack<T>(local_buffer, offset);
       store_pack_volatile<T>(local_buffer, offset, reset);
     }
   }
   debug_commit_per_block_epoch(epoch_slot, epoch);
 }
 
+// TP8 UNSTAGED. Each four-rank island reduces the same chunk. For C1 the owners are R1 and R5.
+//   C1 from R0..R3 -> R1 <-- exchange island sums --> R5 <- C1 from R4..R7
+//                     |                               |
+//                     +-> C1 to R0..R3                +-> C1 to R4..R7
+// Each pack has its own sentinel wait and clear. Index the cross-island slot by
+// the paired owner's global rank.
 template <typename T, bool UsePdl>
 __global__ __launch_bounds__(1024, 1) void ipc_topo_rsag8_push_param_kernel(
     const PushOneshotParamData<T> __grid_constant__ params) {
@@ -1367,174 +1254,51 @@ __global__ __launch_bounds__(1024, 1) void ipc_topo_rsag8_push_param_kernel(
   int cross_base = base ^ 4;
   int local_rank = params.rank - base;
 
-  if constexpr (std::is_same_v<T, half> || std::is_same_v<T, nv_bfloat16>) {
-    uint4 const* input = reinterpret_cast<uint4 const*>(params.input);
-    auto* local_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[params.rank]);
-    uint4 reset = {0u, 0u, 0u, 0u};
+  const auto* input = reinterpret_cast<const Pack*>(params.input);
+  auto* output = reinterpret_cast<Pack*>(params.output);
+  auto* local_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[params.rank]);
+  const Pack reset = zero_pack<T>();
+  const int my_slot = stage_offset + params.rank * params.rank_stride_packs;
 
-    for (int idx = tid; idx < params.num_packs; idx += stride) {
-      int chunk = rsag_owner_for_pack<4>(idx, part);
-      int owner = base + chunk;
-      auto* owner_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[owner]);
-      int input_offset = stage_offset + params.rank * params.rank_stride_packs + idx;
-      uint4 local_value = input[idx];
-      uint4 publish_input = clear_pos_zero_u4_16(local_value);
-      store_u4_volatile(owner_buffer, input_offset, publish_input);
-
-      if (local_rank == chunk) {
-        uint4 values[4];
-        while (true) {
-          bool waiting = false;
-#pragma unroll
-          for (int peer_local = 0; peer_local < 4; ++peer_local) {
-            int peer = base + peer_local;
-            int offset = stage_offset + peer * params.rank_stride_packs + idx;
-            values[peer_local] = load_u4_volatile(local_buffer, offset);
-            waiting |= has_pos_zero_u4_16(values[peer_local]);
-          }
-          if (!waiting) {
-            break;
-          }
-        }
-        uint4 local_sum = values[0];
-#pragma unroll
-        for (int peer_local = 1; peer_local < 4; ++peer_local) {
-          local_sum = packed_add_u4<T>(local_sum, values[peer_local]);
-        }
-#pragma unroll
-        for (int peer_local = 0; peer_local < 4; ++peer_local) {
-          int peer = base + peer_local;
-          int offset = stage_offset + peer * params.rank_stride_packs + idx;
-          store_u4_volatile(local_buffer, offset, reset);
-        }
-
-        int cross_owner = cross_base + chunk;
-        auto* cross_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[cross_owner]);
-        int cross_write = stage_offset + params.rank * params.rank_stride_packs + idx;
-        uint4 publish_sum = clear_pos_zero_u4_16(local_sum);
-        store_u4_volatile(cross_buffer, cross_write, publish_sum);
-
-        int cross_read = stage_offset + cross_owner * params.rank_stride_packs + idx;
-        uint4 cross_sum;
-        while (true) {
-          cross_sum = load_u4_volatile(local_buffer, cross_read);
-          if (!has_pos_zero_u4_16(cross_sum)) {
-            break;
-          }
-        }
-        uint4 final_value = packed_add_u4<T>(local_sum, cross_sum);
-        reinterpret_cast<uint4*>(params.output)[idx] = final_value;
-        store_u4_volatile(local_buffer, cross_read, reset);
-
-        uint4 publish_final = clear_pos_zero_u4_16(final_value);
-#pragma unroll
-        for (int peer_local = 0; peer_local < 4; ++peer_local) {
-          int peer = base + peer_local;
-          if (peer == params.rank) {
-            continue;
-          }
-          auto* peer_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[peer]);
-          int final_offset = stage_offset + params.rank * params.rank_stride_packs + idx;
-          store_u4_volatile(peer_buffer, final_offset, publish_final);
-        }
-      } else {
-        int final_offset = stage_offset + owner * params.rank_stride_packs + idx;
-        uint4 final_value;
-        while (true) {
-          final_value = load_u4_volatile(local_buffer, final_offset);
-          if (!has_pos_zero_u4_16(final_value)) {
-            break;
-          }
-        }
-        reinterpret_cast<uint4*>(params.output)[idx] = final_value;
-        store_u4_volatile(local_buffer, final_offset, reset);
-      }
+  for (int idx = tid; idx < params.num_packs; idx += stride) {
+    const int chunk = rsag_owner_for_pack<4>(idx, part);
+    const int owner = base + chunk;
+    const Pack own = sentinel_pack<T>(load_input_pack<T>(input, idx));
+    if (owner != params.rank) {
+      auto* dest = reinterpret_cast<Pack*>(params.tmp_ptrs[owner]);
+      store_pack_volatile<T>(dest, my_slot + idx, own);
     }
-  } else {
-    Pack const* input = reinterpret_cast<Pack const*>(params.input);
-    auto* local_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[params.rank]);
-    Pack reset = zero_pack<T>();
-
-    for (int idx = tid; idx < params.num_packs; idx += stride) {
-      int chunk = rsag_owner_for_pack<4>(idx, part);
-      int owner = base + chunk;
-      auto* owner_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[owner]);
-      int input_offset = stage_offset + params.rank * params.rank_stride_packs + idx;
-      Pack local_value = input[idx];
-      Pack publish_input = local_value;
-      clear_pos_zero_pack<T>(publish_input);
-      store_pack_volatile<T>(owner_buffer, input_offset, publish_input);
-
-      if (local_rank == chunk) {
-        Pack values[4];
-        while (true) {
-          bool waiting = false;
+    if (owner == params.rank) {
+      Pack values[4];
+      read_contributions<T>(values, own, local_buffer,
+                            stage_offset + base * params.rank_stride_packs + idx,
+                            params.rank_stride_packs, local_rank);
+      const Pack local_sum = reduce_loaded_packs<T, 4>(values);
 #pragma unroll
-          for (int peer_local = 0; peer_local < 4; ++peer_local) {
-            int peer = base + peer_local;
-            int offset = stage_offset + peer * params.rank_stride_packs + idx;
-            values[peer_local] = load_pack_volatile<T>(local_buffer, offset);
-            waiting |= has_pos_zero_pack<T>(values[peer_local]);
-          }
-          if (!waiting) {
-            break;
-          }
-        }
-        Pack local_sum = values[0];
-#pragma unroll
-        for (int peer_local = 1; peer_local < 4; ++peer_local) {
-          local_sum = add_pack<T>(local_sum, values[peer_local]);
-        }
-#pragma unroll
-        for (int peer_local = 0; peer_local < 4; ++peer_local) {
-          int peer = base + peer_local;
-          int offset = stage_offset + peer * params.rank_stride_packs + idx;
-          store_pack_volatile<T>(local_buffer, offset, reset);
-        }
-
-        int cross_owner = cross_base + chunk;
-        auto* cross_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[cross_owner]);
-        int cross_write = stage_offset + params.rank * params.rank_stride_packs + idx;
-        Pack publish_sum = local_sum;
-        clear_pos_zero_pack<T>(publish_sum);
-        store_pack_volatile<T>(cross_buffer, cross_write, publish_sum);
-
-        int cross_read = stage_offset + cross_owner * params.rank_stride_packs + idx;
-        Pack cross_sum;
-        while (true) {
-          cross_sum = load_pack_volatile<T>(local_buffer, cross_read);
-          if (!has_pos_zero_pack<T>(cross_sum)) {
-            break;
-          }
-        }
-        Pack final_value = add_pack<T>(local_sum, cross_sum);
-        reinterpret_cast<Pack*>(params.output)[idx] = final_value;
-        store_pack_volatile<T>(local_buffer, cross_read, reset);
-
-        Pack publish_final = final_value;
-        clear_pos_zero_pack<T>(publish_final);
-#pragma unroll
-        for (int peer_local = 0; peer_local < 4; ++peer_local) {
-          int peer = base + peer_local;
-          if (peer == params.rank) {
-            continue;
-          }
-          auto* peer_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[peer]);
-          int final_offset = stage_offset + params.rank * params.rank_stride_packs + idx;
-          store_pack_volatile<T>(peer_buffer, final_offset, publish_final);
-        }
-      } else {
-        int final_offset = stage_offset + owner * params.rank_stride_packs + idx;
-        Pack final_value;
-        while (true) {
-          final_value = load_pack_volatile<T>(local_buffer, final_offset);
-          if (!has_pos_zero_pack<T>(final_value)) {
-            break;
-          }
-        }
-        reinterpret_cast<Pack*>(params.output)[idx] = final_value;
-        store_pack_volatile<T>(local_buffer, final_offset, reset);
+      for (int i = 0; i < 4; ++i) {
+        if (i != local_rank)
+          store_pack_volatile<T>(local_buffer,
+                                 stage_offset + (base + i) * params.rank_stride_packs + idx, reset);
       }
+      const int cross_owner = cross_base + chunk;
+      auto* cross_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[cross_owner]);
+      store_pack_volatile<T>(cross_buffer, my_slot + idx, sentinel_pack<T>(local_sum));
+      const int cross_read = stage_offset + cross_owner * params.rank_stride_packs + idx;
+      const Pack sum = add_pack<T>(local_sum, wait_sentinel_pack<T>(local_buffer, cross_read));
+      output[idx] = sum;
+      store_pack_volatile<T>(local_buffer, cross_read, reset);
+      const Pack publish = sentinel_pack<T>(sum);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        if (i != local_rank) {
+          auto* dest = reinterpret_cast<Pack*>(params.tmp_ptrs[base + i]);
+          store_pack_volatile<T>(dest, my_slot + idx, publish);
+        }
+      }
+    } else {
+      const int offset = stage_offset + owner * params.rank_stride_packs + idx;
+      output[idx] = wait_sentinel_pack<T>(local_buffer, offset);
+      store_pack_volatile<T>(local_buffer, offset, reset);
     }
   }
 
@@ -1563,6 +1327,11 @@ __global__ __launch_bounds__(1024, 1) void ipc_topo_rsag8_push_param_kernel(
 //
 // Costs six extra island barriers, so the policy only selects this above a
 // payload threshold.
+// TP8 STAGED_RING. Each island runs three directed passes. Follow R0.
+//   send to R1, R2, R3 in turn -> reduce C0 -> exchange C0 with R4 -> fan out sum(C0)
+//   cross-island write in call k: bank[k % 2]     next call: bank[(k+1) % 2]
+// The final island barrier waits for local readers. The two-sided cross-island
+// rendezvous and alternating banks protect a slower partner across calls.
 template <typename T, bool UsePdl>
 __global__ __launch_bounds__(1024, 1) void ipc_topo_rsag8_ring_push_param_kernel(
     const PushOneshotParamData<T> __grid_constant__ params) {
@@ -1774,6 +1543,11 @@ __global__ __launch_bounds__(1024, 1) void ipc_topo_rsag8_ring_push_param_kernel
   pdl_grid_release_const<UsePdl>();
 }
 
+// TP8 STAGED assigns four chunks to four CTA groups. Follow C1.
+//   CTAs 1,5,9,... -> island owners R1 and R5 -> exchange sums -> fan out within each island
+// Each group's stride uses gridDim.x / 4, so blocks must be a positive multiple
+// of four. Island readers acknowledge the result after reading it, before the
+// owner can reuse that staging space.
 template <typename T, bool UsePdl>
 __global__ __launch_bounds__(1024, 1) void ipc_topo_rsag8_block_param_kernel(
     const PushOneshotParamData<T> __grid_constant__ params) {
@@ -1813,169 +1587,65 @@ __global__ __launch_bounds__(1024, 1) void ipc_topo_rsag8_block_param_kernel(
   const int call_epoch = advance_scratch_epoch(scratch_state, epoch_slot);
   const int stage_offset = call_epoch * params.epoch_stride_packs;
 
-  if constexpr (std::is_same_v<T, half> || std::is_same_v<T, nv_bfloat16>) {
-    uint4 const* input = reinterpret_cast<uint4 const*>(params.input);
-    auto* owner_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[owner]);
-    for (int idx = start + tid; idx < end; idx += stride) {
-      int offset = stage_offset + params.rank * params.rank_stride_packs + idx;
-      store_u4_volatile(owner_buffer, offset, input[idx]);
-    }
+  const auto* input = reinterpret_cast<const Pack*>(params.input);
+  auto* output = reinterpret_cast<Pack*>(params.output);
+  auto* local_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[params.rank]);
+  const int my_slot = stage_offset + params.rank * params.rank_stride_packs;
+  if (params.rank != owner) {
+    auto* dest = reinterpret_cast<Pack*>(params.tmp_ptrs[owner]);
+    for (int idx = start + tid; idx < end; idx += stride)
+      store_pack_volatile<T>(dest, my_slot + idx, load_input_pack<T>(input, idx));
     __threadfence_system();
-    island_owner_gather(params.signal_ptrs, params.rank, base, owner, params.max_blocks, 1, flag);
-
-    auto* local_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[params.rank]);
-    if (params.rank == owner) {
-      for (int idx = start + tid; idx < end; idx += stride) {
-        uint4 v0 = load_u4_volatile(local_buffer,
-                                    stage_offset + (base + 0) * params.rank_stride_packs + idx);
-        uint4 v1 = load_u4_volatile(local_buffer,
-                                    stage_offset + (base + 1) * params.rank_stride_packs + idx);
-        uint4 v2 = load_u4_volatile(local_buffer,
-                                    stage_offset + (base + 2) * params.rank_stride_packs + idx);
-        uint4 v3 = load_u4_volatile(local_buffer,
-                                    stage_offset + (base + 3) * params.rank_stride_packs + idx);
-        uint4 local_sum = packed_add_u4<T>(packed_add_u4<T>(v0, v1), packed_add_u4<T>(v2, v3));
-        auto* cross_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[cross_owner]);
-        int cross_write = stage_offset + params.rank * params.rank_stride_packs + idx;
-        store_u4_volatile(cross_buffer, cross_write, local_sum);
-      }
-    }
-    if (params.rank == owner) {
-      __threadfence_system();
-    }
-    owner_pair_barrier(params.signal_ptrs, params.rank, owner, cross_owner, params.max_blocks, 2,
-                       flag);
-    debug_cross_read_stall(params.rank);
-
-    if (params.rank == owner) {
-      for (int idx = start + tid; idx < end; idx += stride) {
-        uint4 v0 = load_u4_volatile(local_buffer,
-                                    stage_offset + (base + 0) * params.rank_stride_packs + idx);
-        uint4 v1 = load_u4_volatile(local_buffer,
-                                    stage_offset + (base + 1) * params.rank_stride_packs + idx);
-        uint4 v2 = load_u4_volatile(local_buffer,
-                                    stage_offset + (base + 2) * params.rank_stride_packs + idx);
-        uint4 v3 = load_u4_volatile(local_buffer,
-                                    stage_offset + (base + 3) * params.rank_stride_packs + idx);
-        uint4 local_sum = packed_add_u4<T>(packed_add_u4<T>(v0, v1), packed_add_u4<T>(v2, v3));
-        uint4 cross_sum = load_u4_volatile(
-            local_buffer, stage_offset + cross_owner * params.rank_stride_packs + idx);
-        uint4 final_value = packed_add_u4<T>(local_sum, cross_sum);
-        reinterpret_cast<uint4*>(params.output)[idx] = final_value;
-#pragma unroll
-        for (int peer_local = 0; peer_local < 4; ++peer_local) {
-          int peer = base + peer_local;
-          if (peer == params.rank) {
-            continue;
-          }
-          auto* peer_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[peer]);
-          int final_offset = stage_offset + params.rank * params.rank_stride_packs + idx;
-          store_u4_volatile(peer_buffer, final_offset, final_value);
-        }
-      }
-    }
-    if (params.rank == owner) {
-      __threadfence_system();
-    }
-    island_owner_ready(params.signal_ptrs, params.rank, base, owner, params.max_blocks, 3, flag);
-
-    if (params.rank != owner) {
-      for (int idx = start + tid; idx < end; idx += stride) {
-        uint4 final_value =
-            load_u4_volatile(local_buffer, stage_offset + owner * params.rank_stride_packs + idx);
-        reinterpret_cast<uint4*>(params.output)[idx] = final_value;
-      }
-    }
-    // WRONG ORDER, and the reason enable_pdl is still refused at the binding:
-    // the trigger fires before island_owner_ack and before the barrier flag
-    // below, so a dependent kernel can start while this call's phase-4 ack and
-    // flag are still being written. Moving the release past both is the fix,
-    // but re-enabling PDL needs a per-kernel audit and an SM90 regression, so
-    // it is left visible rather than quietly reordered.
-    pdl_grid_release_const<UsePdl>();
-    island_owner_ack(params.signal_ptrs, params.rank, base, owner, params.max_blocks, 4, flag);
-  } else {
-    Pack const* input = reinterpret_cast<Pack const*>(params.input);
-    auto* owner_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[owner]);
-    for (int idx = start + tid; idx < end; idx += stride) {
-      int offset = stage_offset + params.rank * params.rank_stride_packs + idx;
-      store_pack_volatile<T>(owner_buffer, offset, input[idx]);
-    }
-    __threadfence_system();
-    island_owner_gather(params.signal_ptrs, params.rank, base, owner, params.max_blocks, 1, flag);
-
-    auto* local_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[params.rank]);
-    if (params.rank == owner) {
-      for (int idx = start + tid; idx < end; idx += stride) {
-        Pack v0 = load_pack_volatile<T>(local_buffer,
-                                        stage_offset + (base + 0) * params.rank_stride_packs + idx);
-        Pack v1 = load_pack_volatile<T>(local_buffer,
-                                        stage_offset + (base + 1) * params.rank_stride_packs + idx);
-        Pack v2 = load_pack_volatile<T>(local_buffer,
-                                        stage_offset + (base + 2) * params.rank_stride_packs + idx);
-        Pack v3 = load_pack_volatile<T>(local_buffer,
-                                        stage_offset + (base + 3) * params.rank_stride_packs + idx);
-        Pack local_sum = add_pack<T>(add_pack<T>(v0, v1), add_pack<T>(v2, v3));
-        auto* cross_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[cross_owner]);
-        int cross_write = stage_offset + params.rank * params.rank_stride_packs + idx;
-        store_pack_volatile<T>(cross_buffer, cross_write, local_sum);
-      }
-    }
-    if (params.rank == owner) {
-      __threadfence_system();
-    }
-    owner_pair_barrier(params.signal_ptrs, params.rank, owner, cross_owner, params.max_blocks, 2,
-                       flag);
-    debug_cross_read_stall(params.rank);
-
-    if (params.rank == owner) {
-      for (int idx = start + tid; idx < end; idx += stride) {
-        Pack v0 = load_pack_volatile<T>(local_buffer,
-                                        stage_offset + (base + 0) * params.rank_stride_packs + idx);
-        Pack v1 = load_pack_volatile<T>(local_buffer,
-                                        stage_offset + (base + 1) * params.rank_stride_packs + idx);
-        Pack v2 = load_pack_volatile<T>(local_buffer,
-                                        stage_offset + (base + 2) * params.rank_stride_packs + idx);
-        Pack v3 = load_pack_volatile<T>(local_buffer,
-                                        stage_offset + (base + 3) * params.rank_stride_packs + idx);
-        Pack local_sum = add_pack<T>(add_pack<T>(v0, v1), add_pack<T>(v2, v3));
-        Pack cross_sum = load_pack_volatile<T>(
-            local_buffer, stage_offset + cross_owner * params.rank_stride_packs + idx);
-        Pack final_value = add_pack<T>(local_sum, cross_sum);
-        reinterpret_cast<Pack*>(params.output)[idx] = final_value;
-#pragma unroll
-        for (int peer_local = 0; peer_local < 4; ++peer_local) {
-          int peer = base + peer_local;
-          if (peer == params.rank) {
-            continue;
-          }
-          auto* peer_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[peer]);
-          int final_offset = stage_offset + params.rank * params.rank_stride_packs + idx;
-          store_pack_volatile<T>(peer_buffer, final_offset, final_value);
-        }
-      }
-    }
-    if (params.rank == owner) {
-      __threadfence_system();
-    }
-    island_owner_ready(params.signal_ptrs, params.rank, base, owner, params.max_blocks, 3, flag);
-
-    if (params.rank != owner) {
-      for (int idx = start + tid; idx < end; idx += stride) {
-        Pack final_value = load_pack_volatile<T>(
-            local_buffer, stage_offset + owner * params.rank_stride_packs + idx);
-        reinterpret_cast<Pack*>(params.output)[idx] = final_value;
-      }
-    }
-    // WRONG ORDER, and the reason enable_pdl is still refused at the binding:
-    // the trigger fires before island_owner_ack and before the barrier flag
-    // below, so a dependent kernel can start while this call's phase-4 ack and
-    // flag are still being written. Moving the release past both is the fix,
-    // but re-enabling PDL needs a per-kernel audit and an SM90 regression, so
-    // it is left visible rather than quietly reordered.
-    pdl_grid_release_const<UsePdl>();
-    island_owner_ack(params.signal_ptrs, params.rank, base, owner, params.max_blocks, 4, flag);
   }
+  island_owner_gather(params.signal_ptrs, params.rank, base, owner, params.max_blocks, 1, flag);
+
+  if (params.rank == owner) {
+    auto* cross_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[cross_owner]);
+    for (int idx = start + tid; idx < end; idx += stride) {
+      Pack values[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        values[i] = i == chunk ? load_input_pack<T>(input, idx)
+                               : load_pack_volatile<T>(
+                                     local_buffer,
+                                     stage_offset + (base + i) * params.rank_stride_packs + idx);
+      }
+      const Pack local_sum =
+          add_pack<T>(add_pack<T>(values[0], values[1]), add_pack<T>(values[2], values[3]));
+      store_pack_volatile<T>(local_buffer, my_slot + idx, local_sum);
+      store_pack_volatile<T>(cross_buffer, my_slot + idx, local_sum);
+    }
+    __threadfence_system();
+  }
+  owner_pair_barrier(params.signal_ptrs, params.rank, owner, cross_owner, params.max_blocks, 2,
+                     flag);
+  debug_cross_read_stall(params.rank);
+
+  if (params.rank == owner) {
+    const int cross_slot = stage_offset + cross_owner * params.rank_stride_packs;
+    for (int idx = start + tid; idx < end; idx += stride) {
+      const Pack sum = add_pack<T>(load_pack_volatile<T>(local_buffer, my_slot + idx),
+                                   load_pack_volatile<T>(local_buffer, cross_slot + idx));
+      output[idx] = sum;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        if (i != chunk) {
+          auto* dest = reinterpret_cast<Pack*>(params.tmp_ptrs[base + i]);
+          store_pack_volatile<T>(dest, my_slot + idx, sum);
+        }
+      }
+    }
+    __threadfence_system();
+  }
+  island_owner_ready(params.signal_ptrs, params.rank, base, owner, params.max_blocks, 3, flag);
+  if (params.rank != owner) {
+    const int slot = stage_offset + owner * params.rank_stride_packs;
+    for (int idx = start + tid; idx < end; idx += stride)
+      output[idx] = load_pack_volatile<T>(local_buffer, slot + idx);
+  }
+  // PDL stays disabled at the binding: the trigger precedes the final ACK.
+  pdl_grid_release_const<UsePdl>();
+  island_owner_ack(params.signal_ptrs, params.rank, base, owner, params.max_blocks, 4, flag);
 
   if (threadIdx.x == 0) {
     store_release_i32(self_signal + flag_offset(blockIdx.x, params.max_blocks, 8), flag);
@@ -1983,7 +1653,12 @@ __global__ __launch_bounds__(1024, 1) void ipc_topo_rsag8_block_param_kernel(
   debug_commit_per_block_epoch(epoch_slot, call_epoch);
 }
 
-template <typename T, int WorldSize, bool UsePdl, bool Fp32Reduce>
+// TP4 UNSTAGED. Each rank computes the full result. Follow pack i on R0.
+//   R0.input[i] -> source slot 0 on R1, R2, and R3 (other ranks send their inputs too)
+//   R0.input[i] + three incoming packs -> R0.output[i]
+// Slots are indexed by sender. Clear the three remote contributions after reading
+// them so the next use of this bank can wait for fresh data.
+template <typename T, int WorldSize, bool UsePdl, bool Fp32Reduce, int Rank>
 __global__ __launch_bounds__(1024, 1) void push_oneshot_param_kernel(
     const PushOneshotParamData<T> __grid_constant__ params) {
   using Pack = typename PackTraits<T>::Pack;
@@ -1996,91 +1671,35 @@ __global__ __launch_bounds__(1024, 1) void push_oneshot_param_kernel(
   int tid = blockIdx.x * blockDim.x + threadIdx.x;
   int stride = gridDim.x * blockDim.x;
 
-  if constexpr (std::is_same_v<T, half> || std::is_same_v<T, nv_bfloat16>) {
-    uint4 const* input = reinterpret_cast<uint4 const*>(params.input);
-    for (int idx = tid; idx < params.num_packs; idx += stride) {
-      uint4 value = clear_pos_zero_u4_16(input[idx]);
+  const auto* input = reinterpret_cast<const Pack*>(params.input);
+  auto* output = reinterpret_cast<Pack*>(params.output);
+  auto* local_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[Rank]);
+  const int my_slot = stage_offset + Rank * params.rank_stride_packs;
+  const Pack reset = zero_pack<T>();
+  for (int idx = tid; idx < params.num_packs; idx += stride) {
+    const Pack publish = sentinel_pack<T>(load_input_pack<T>(input, idx));
 #pragma unroll
-      for (int peer = 0; peer < WorldSize; ++peer) {
-        auto* peer_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[peer]);
-        int peer_offset = stage_offset + params.rank * params.rank_stride_packs + idx;
-        store_u4_volatile(peer_buffer, peer_offset, value);
-      }
+    for (int step = 1; step < WorldSize; ++step) {
+      const int peer = (Rank + step) % WorldSize;
+      auto* dest = reinterpret_cast<Pack*>(params.tmp_ptrs[peer]);
+      store_pack_volatile<T>(dest, my_slot + idx, publish);
     }
-
-    auto* local_buffer = reinterpret_cast<uint4*>(params.tmp_ptrs[params.rank]);
-    uint4 reset = {0u, 0u, 0u, 0u};
-    for (int idx = tid; idx < params.num_packs; idx += stride) {
-      uint4 values[WorldSize];
-      while (true) {
-        bool waiting = false;
-#pragma unroll
-        for (int peer = 0; peer < WorldSize; ++peer) {
-          int peer_offset = stage_offset + peer * params.rank_stride_packs + idx;
-          values[peer] = load_u4_volatile(local_buffer, peer_offset);
-          waiting |= has_pos_zero_u4_16(values[peer]);
-        }
-        if (!waiting) {
-          break;
-        }
-      }
-
-      uint4 acc;
-      if constexpr (Fp32Reduce) {
-        acc = reduce_u4_fp32<T, WorldSize>(values);
-      } else {
-        acc = values[0];
-#pragma unroll
-        for (int peer = 1; peer < WorldSize; ++peer) {
-          acc = packed_add_u4<T>(acc, values[peer]);
-        }
-      }
-      reinterpret_cast<uint4*>(params.output)[idx] = acc;
-
-#pragma unroll
-      for (int peer = 0; peer < WorldSize; ++peer) {
-        int peer_offset = stage_offset + peer * params.rank_stride_packs + idx;
-        local_buffer[peer_offset] = reset;
-      }
+  }
+  for (int idx = tid; idx < params.num_packs; idx += stride) {
+    Pack values[WorldSize];
+    read_contributions<T>(values, sentinel_pack<T>(load_input_pack<T>(input, idx)), local_buffer,
+                          stage_offset + idx, params.rank_stride_packs, Rank);
+    if constexpr (Fp32Reduce && (std::is_same_v<T, half> || std::is_same_v<T, nv_bfloat16>)) {
+      const auto& words = reinterpret_cast<const uint4(&)[WorldSize]>(values);
+      reinterpret_cast<uint4*>(output)[idx] = reduce_u4_fp32<T, WorldSize>(words);
+    } else {
+      output[idx] = reduce_loaded_packs<T, WorldSize>(values);
     }
-  } else {
-    Pack const* input = reinterpret_cast<Pack const*>(params.input);
-    for (int idx = tid; idx < params.num_packs; idx += stride) {
-      Pack value = input[idx];
-      clear_pos_zero_pack<T>(value);
 #pragma unroll
-      for (int peer = 0; peer < WorldSize; ++peer) {
-        Pack* peer_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[peer]);
-        int peer_offset = stage_offset + params.rank * params.rank_stride_packs + idx;
-        store_pack_volatile<T>(peer_buffer, peer_offset, value);
-      }
-    }
-
-    Pack* local_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[params.rank]);
-    Pack reset = zero_pack<T>();
-    for (int idx = tid; idx < params.num_packs; idx += stride) {
-      Pack values[WorldSize];
-      while (true) {
-        bool waiting = false;
-#pragma unroll
-        for (int peer = 0; peer < WorldSize; ++peer) {
-          int peer_offset = stage_offset + peer * params.rank_stride_packs + idx;
-          values[peer] = load_pack_volatile<T>(local_buffer, peer_offset);
-          waiting |= has_pos_zero_pack<T>(values[peer]);
-        }
-        if (!waiting) {
-          break;
-        }
-      }
-
-      Pack acc = reduce_loaded_packs<T, WorldSize>(values);
-      reinterpret_cast<Pack*>(params.output)[idx] = acc;
-
-#pragma unroll
-      for (int peer = 0; peer < WorldSize; ++peer) {
-        int peer_offset = stage_offset + peer * params.rank_stride_packs + idx;
-        local_buffer[peer_offset] = reset;
-      }
+    for (int step = 1; step < WorldSize; ++step) {
+      const int peer = (Rank + step) % WorldSize;
+      store_pack_volatile<T>(local_buffer, stage_offset + peer * params.rank_stride_packs + idx,
+                             reset);
     }
   }
 
@@ -2228,6 +1847,21 @@ inline cudaError_t launch(Kernel kernel, dim3 grid, dim3 block, cudaStream_t str
   return cudaGetLastError();
 }
 
+// The communicator rank is fixed at launch. Specializing it lets the
+// compiler remove self from the unrolled remote loads, stores and clears.
+template <typename T, bool UsePdl>
+inline cudaError_t launch_tp4_oneshot(const PushOneshotParamData<T>& params, dim3 grid, dim3 cta,
+                                      cudaStream_t stream) {
+  using Kernel = decltype(&push_oneshot_param_kernel<T, 4, UsePdl, false, 0>);
+  static const Kernel kernels[] = {
+      push_oneshot_param_kernel<T, 4, UsePdl, false, 0>,
+      push_oneshot_param_kernel<T, 4, UsePdl, false, 1>,
+      push_oneshot_param_kernel<T, 4, UsePdl, false, 2>,
+      push_oneshot_param_kernel<T, 4, UsePdl, false, 3>,
+  };
+  return launch(kernels[params.rank], grid, cta, stream, UsePdl, params);
+}
+
 // Kernel selection. `variant` is picked by the caller rather than by a
 // threshold here, because the crossovers depend on the fabric and are measured
 // per machine.
@@ -2236,7 +1870,7 @@ inline cudaError_t launch(Kernel kernel, dim3 grid, dim3 block, cudaStream_t str
 //     2    kUnstaged     ipc_tp2_remote_push_kernel<false>     (block scratch)
 //     2    kStaged       ipc_tp2_remote_push_kernel<true>      (block scratch)
 //     4    kUnstaged     push_oneshot_param_kernel             (pack  scratch)
-//     4    kStaged       ipc_rsag_push_param_kernel<4>         (block scratch)
+//     4    kStaged       ipc_rsag_push_param_kernel<4>         (pack  scratch)
 //     4    kStagedRing   ipc_rsag_ring_push_param_kernel<4>    (block scratch)
 //     8    kUnstaged     ipc_topo_rsag8_push_param_kernel      (pack  scratch)
 //     8    kStaged       ipc_topo_rsag8_block_param_kernel     (block scratch)
@@ -2299,9 +1933,9 @@ cudaError_t all_reduce(const T* input, T* output, int64_t numel, const PeerViews
   // Region and counter are chosen together: a kernel reading one region while
   // advancing another's epoch would corrupt both. Which kernels may share a
   // region is a protocol question, not a partitioning one -- see ScratchRegion.
-  const ScratchRegion region = (variant == Variant::kUnstaged || variant == Variant::kFlatStaged)
-                                   ? ScratchRegion::kPack
-                                   : ScratchRegion::kBlock;
+  const bool uses_sentinel = variant == Variant::kUnstaged || variant == Variant::kFlatStaged ||
+                             (world_size == 4 && variant == Variant::kStaged);
+  const ScratchRegion region = uses_sentinel ? ScratchRegion::kPack : ScratchRegion::kBlock;
   const uint64_t* scratch = region == ScratchRegion::kPack ? views.pack : views.block;
   for (int peer = 0; peer < world_size; ++peer) {
     params.tmp_ptrs[peer] = scratch[peer];
@@ -2336,7 +1970,7 @@ cudaError_t all_reduce(const T* input, T* output, int64_t numel, const PeerViews
     }                                                                                      \
     switch (variant) {                                                                     \
       case Variant::kUnstaged:                                                             \
-        return FI_PCIE_IPC_LAUNCH((push_oneshot_param_kernel<T, 4, PDL, false>), PDL);     \
+        return launch_tp4_oneshot<T, PDL>(params, grid, cta, stream);                      \
       case Variant::kStaged:                                                               \
         return FI_PCIE_IPC_LAUNCH((ipc_rsag_push_param_kernel<T, 4, PDL>), PDL);           \
       case Variant::kStagedRing:                                                           \

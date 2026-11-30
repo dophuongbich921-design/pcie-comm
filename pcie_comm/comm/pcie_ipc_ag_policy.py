@@ -25,7 +25,7 @@ from enum import IntEnum
 from functools import lru_cache
 from typing import Optional
 
-from .runtime.constants import AG_RS_MAX_BLOCKS, AG_RS_MAX_THREADS, PACK_BYTES
+from .runtime.constants import AG_RS_MAX_BLOCKS, AG_RS_MAX_THREADS, CODEC_MAX_PIECES, PACK_BYTES
 
 # Historical seed heuristics in per-rank input bytes. These are not universal
 # measured crossovers; tune() compares every admitted variant on this device.
@@ -39,6 +39,30 @@ class PcieIpcAllGatherVariant(IntEnum):
     FLAT_PUSH = 0
     RECURSIVE_DOUBLING = 1
     COPY_ENGINE = 2
+    # The compressed schedules use blocks for piece count and threads for decode grid.
+    LOSSLESS_RING = 3
+    LOSSLESS_RECURSIVE_DOUBLING = 4
+    LOSSLESS_RELAY_ONE = 5
+    LOSSLESS_RELAY_TWO = 6
+    LOSSLESS_ROTATING_RING = 7
+    LOSSLESS_ROTATING_RING_3BIT = 8
+
+
+_RELAY_VARIANTS = (
+    PcieIpcAllGatherVariant.LOSSLESS_RELAY_ONE, PcieIpcAllGatherVariant.LOSSLESS_RELAY_TWO
+)
+_ISLAND_VARIANTS = (
+    *_RELAY_VARIANTS,
+    PcieIpcAllGatherVariant.LOSSLESS_ROTATING_RING,
+    PcieIpcAllGatherVariant.LOSSLESS_ROTATING_RING_3BIT,
+)
+_CODEC_VARIANTS = (
+    # TODO: Remove A2 v5/v6 from the tuning candidates. Neither relay was selected at any of the
+    # 23 sizes in the L40S TP8 (4+4) benchmark (docs/benchmarks/tp8_tuned_vs_nccl.csv).
+    *_ISLAND_VARIANTS,
+    PcieIpcAllGatherVariant.LOSSLESS_RING,
+    PcieIpcAllGatherVariant.LOSSLESS_RECURSIVE_DOUBLING,
+)
 
 
 @dataclass(frozen=True)
@@ -70,12 +94,21 @@ def _is_launchable(
         or not isinstance(config.variant, PcieIpcAllGatherVariant)
     ):
         return False
+    if config.variant in _ISLAND_VARIANTS and (world_size != 8 or not ordered_4plus4):
+        return False
+    if config.variant in _CODEC_VARIANTS:
+        pieces = config.blocks
+        return (
+            0 < pieces <= CODEC_MAX_PIECES.get(world_size, 0)
+            and pieces & (pieces - 1) == 0
+            and 4 <= config.threads <= 2048
+        )
     if not 0 < config.blocks <= max_blocks:
         return False
     if not 32 <= config.threads <= AG_RS_MAX_THREADS or config.threads % 32 != 0:
         return False
     if config.variant == PcieIpcAllGatherVariant.COPY_ENGINE:
-        return world_size == 8 and ordered_4plus4 and config.blocks == 1 and config.threads == 32
+        return world_size in (2, 4, 8) and config.blocks == 1 and config.threads == 32
     if config.variant == PcieIpcAllGatherVariant.FLAT_PUSH:
         return world_size == 4
     return config.variant == PcieIpcAllGatherVariant.RECURSIVE_DOUBLING
@@ -104,7 +137,7 @@ def get_pcie_ipc_all_gather_launch_config(
         Bytes per element: 2 for BF16/FP16 or 4 for FP32. Defaults to 2.
     ordered_4plus4 : bool, optional
         Whether topology discovery verified the supported TP8 placement with
-        logical ranks 0-3 and 4-7 forming the two four-GPU islands. This admits
+        logical ranks 0-3 and 4-7 forming the two four-GPU islands. This favors
         the copy-engine variant; otherwise TP8 uses recursive doubling.
 
     Returns

@@ -130,6 +130,10 @@ def decide_pcie_ipc_ag_rs_topology(
     )
 
 
+def classify_pcie_ipc_islands(gathered: List[PcieIpcTopologyEvidence]) -> PcieIpcAgRsTopology:
+    return decide_pcie_ipc_ag_rs_topology([_rank_links(t) for t in gathered])
+
+
 def resolve_pcie_ipc_ag_rs_topology(
     group: ProcessGroup, device: torch.device
 ) -> PcieIpcAgRsTopology:
@@ -137,4 +141,4 @@ def resolve_pcie_ipc_ag_rs_topology(
     gathered = collect_pcie_ipc_topology(
         group, device, probe_links=dist.get_world_size(group=group) == 8
     )
-    return decide_pcie_ipc_ag_rs_topology([_rank_links(t) for t in gathered])
+    return classify_pcie_ipc_islands(gathered)

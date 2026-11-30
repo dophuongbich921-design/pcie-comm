@@ -45,7 +45,7 @@ class _PcieIpcWorkspace:
         workspace_size_name: str,
         init_name: str,
         dispose_name: str,
-        layout_uses_ordered_4plus4: bool = False,
+        has_copy_engine: bool = False,
     ) -> None:
         if not dist.is_initialized():
             raise RuntimeError("torch.distributed must be initialized first")
@@ -113,7 +113,7 @@ class _PcieIpcWorkspace:
             workspace_size = getattr(module, workspace_size_name)
             init = getattr(module, init_name)
             self._dispose = getattr(module, dispose_name)
-            layout_args = (self.ordered_4plus4,) if layout_uses_ordered_4plus4 else ()
+            layout_args = (True,) if has_copy_engine else ()
             nbytes = workspace_size(
                 self.world_size,
                 self.max_numel,

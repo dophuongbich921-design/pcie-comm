@@ -2,7 +2,7 @@
 
 import functools
 from types import SimpleNamespace
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -11,10 +11,12 @@ from torch.distributed import ProcessGroup
 from ..jit.comm import gen_pcie_ipc_comm_module
 from ..utils import register_custom_op
 from .pcie_ipc_lossless import LosslessAllReduceWorkspace
-from .pcie_ipc_pipeline import PipelineWorkspace, RdmaRingConfig
+from .pcie_ipc_pipeline import PipelineWorkspace
 from .pcie_ipc_policy import (
     IpcLaunchConfig,
     IpcVariant,
+    _CODEC_VARIANTS,
+    _ISLAND_CODEC_VARIANTS,
     _is_launchable,
     get_pcie_ipc_launch_config,
 )
@@ -82,7 +84,7 @@ class PcieIpcAllReduceWorkspace:
     """Shared workspace for out-of-place PCIe IPC all-reduce.
 
     Allocates one IPC-shared slab per rank and dispatches SM, Copy Engine,
-    Butterfly/RDMA pipeline, or Lossless Codec kernels. Call :meth:`tune` once
+    CE butterfly pipeline, or Lossless Codec kernels. Call :meth:`tune` once
     per machine to find exact payload crossover points and persist a piecewise
     Hockney lower-envelope table.
     """
@@ -97,12 +99,11 @@ class PcieIpcAllReduceWorkspace:
         tune_batches: Optional[Sequence[int]] = None,
         tune_cache: Optional[str] = None,
         enable_pipeline: bool = True,
-        rdma: Optional[RdmaRingConfig] = None,
-        enable_codec: bool = True,
+        enable_codec: Optional[bool] = None,
     ) -> None:
         self._pipeline = None
         self.pipeline_supported = False
-        self.rdma_signature = ()
+        self.pipeline_signature = ()
         self._codec = None
         self.codec_supported = False
         self.codec_signature = ()
@@ -146,16 +147,8 @@ class PcieIpcAllReduceWorkspace:
             try:
                 if not isinstance(enable_pipeline, bool):
                     raise ValueError("enable_pipeline must be bool")
-                if not isinstance(enable_codec, bool):
+                if enable_codec is not None and not isinstance(enable_codec, bool):
                     raise ValueError("enable_codec must be bool")
-                if rdma is not None:
-                    if (
-                        not isinstance(rdma, RdmaRingConfig)
-                        or self.world_size != 8
-                        or not enable_pipeline
-                    ):
-                        raise ValueError("rdma requires a TP8 workspace with enable_pipeline=True")
-                    rdma.validate()
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
 
@@ -169,13 +162,14 @@ class PcieIpcAllReduceWorkspace:
                 "tune_cache": self._tune_cache,
                 "enable_pipeline": enable_pipeline,
                 "enable_codec": enable_codec,
-                "rdma": repr(rdma),
+                "dtype": str(dtype),
             },
             "validating arguments",
         )
 
         try:
             decision = resolve_pcie_ipc_profile(group, requested=profile)
+            self.ordered_4plus4 = decision.ordered_4plus4
             self.profile = decision.profile
             self.profile_reason = decision.reason
             module = get_pcie_ipc_comm_module()
@@ -213,14 +207,16 @@ class PcieIpcAllReduceWorkspace:
             raise
 
         try:
-            if enable_pipeline and (self.world_size == 4 or rdma is not None):
-                self._pipeline = PipelineWorkspace(group, max_numel, self.profile, rdma)
+            if enable_pipeline and self.world_size == 4:
+                self._pipeline = PipelineWorkspace(group, max_numel)
                 self.pipeline_supported = True
-                self.rdma_signature = self._pipeline.signature
-            if enable_codec and (self.world_size in (2, 4) or rdma is not None):
-                self._codec = LosslessAllReduceWorkspace(group, max_numel, rdma=rdma)
+                self.pipeline_signature = self._pipeline.signature
+            if dtype == torch.bfloat16 and enable_codec is not False:
+                self._codec = LosslessAllReduceWorkspace(group, max_numel)
                 self.codec_supported = True
                 self.codec_signature = self._codec.signature
+                if self.world_size == 8:
+                    self.codec_signature += ("island-v2-3bit" if self.ordered_4plus4 else "island-v1", self.ordered_4plus4)
             self._tuning_state = EnvelopeTuningState(
                 AllReduceTuningAdapter(self),
                 cache_path=self._tune_cache,
@@ -279,17 +275,26 @@ class PcieIpcAllReduceWorkspace:
     def supports(self, inp: torch.Tensor) -> bool:
         return self.launch_config(inp) is not None
 
-    def tuning_envelope(self, dtype: Optional[torch.dtype] = None) -> Optional[CompiledEnvelope]:
+    def tuning_envelope(
+        self,
+        dtype: Optional[torch.dtype] = None,
+        *,
+        batch: Optional[int] = None,
+        payload_bytes: Optional[int] = None,
+    ) -> Optional[CompiledEnvelope]:
         """Return the active compiled payload envelope, or ``None`` if untuned."""
         if self._tuning_state is None:
             return None
-        return self._tuning_state.tuning_envelope(dtype or self.dtype)
+        return self._tuning_state.tuning_envelope(
+            dtype or self.dtype, batch=batch, payload_bytes=payload_bytes
+        )
 
     def tuned_launch_config(self, inp: torch.Tensor) -> Optional[IpcLaunchConfig]:
         seed = self.launch_config(inp)
         if seed is None or self._tuning_state is None:
             return seed
-        return self._tuning_state.tuned_launch_config(inp, seed)
+        batch = inp.numel() // inp.shape[-1]
+        return self._tuning_state.tuned_launch_config(inp, seed, batch=batch)
 
     def all_reduce(
         self,
@@ -327,25 +332,35 @@ class PcieIpcAllReduceWorkspace:
         config: IpcLaunchConfig,
         enable_pdl: bool = False,
     ) -> None:
-        if config.variant == IpcVariant.LOSSLESS_CODEC:
-            if self._codec is None:
-                raise ValueError("codec is not enabled; TP8 also requires rdma=RdmaRingConfig(...)")
+        # AllReduce dispatch by IpcVariant ID (8 is reserved).
+        #   0..3 -> raw SM kernels       4..6 -> raw CE ring, island, or ring with memops
+        #   7    -> TP4 CE butterfly        9 -> BF16 codec with a schedule for each world size
+        #   10..11 -> TP8 4+4 with a single or two-wave owner exchange
+        #   12 -> same four-stage simultaneous schedule with the 3-bit encoder
+        # SM kernels interpret blocks/threads as launch geometry. The codec uses them
+        # as piece count and decode grid size. All ranks must select the same protocol
+        # so that senders publish to the slots their peers poll.
+        if config.variant in _CODEC_VARIANTS:
+            if config.variant in _ISLAND_CODEC_VARIANTS and not self.ordered_4plus4:
+                raise ValueError("island AllReduce requires ordered TP8 4+4 topology")
+            if self._codec is None or inp.dtype != torch.bfloat16:
+                raise ValueError("BF16 codec is not enabled for this input")
             if enable_pdl or not _is_launchable(
                 self.world_size, config, self.max_blocks, inp.numel(), inp.element_size()
             ):
                 raise ValueError("invalid codec launch configuration, shape or PDL request")
-            self._codec.launch(inp, out, config.blocks + 128 * config.threads)
+            code = config.blocks + 128 * config.threads
+            if config.variant == IpcVariant.LOSSLESS_CODEC:
+                self._codec.launch(inp, out, code)
+            elif config.variant == IpcVariant.LOSSLESS_ISLAND_3BIT:
+                self._codec.launch_island_narrow(inp, out, code)
+            else:
+                stagger = config.variant == IpcVariant.LOSSLESS_ISLAND_STAGGERED
+                self._codec.launch_island(inp, out, code, stagger)
             return
-        if config.variant in (IpcVariant.COPY_ENGINE_BUTTERFLY, IpcVariant.COPY_ENGINE_RDMA_RING):
-            expected = (
-                IpcVariant.COPY_ENGINE_BUTTERFLY
-                if self.world_size == 4
-                else IpcVariant.COPY_ENGINE_RDMA_RING
-            )
-            if self._pipeline is None or config.variant != expected:
-                raise ValueError(
-                    "pipeline variant is not enabled for this workspace; TP8 needs rdma=RdmaRingConfig(...)"
-                )
+        if config.variant == IpcVariant.COPY_ENGINE_BUTTERFLY:
+            if self._pipeline is None:
+                raise ValueError("TP4 CE butterfly is not enabled for this workspace")
             if enable_pdl or not _is_launchable(
                 self.world_size, config, self.max_blocks, inp.numel(), inp.element_size()
             ):
@@ -391,7 +406,13 @@ class PcieIpcAllReduceWorkspace:
         tune_group=None,
         warmup: int = TUNE_WARMUP,
         repeat: int = TUNE_REPEAT,
+        cudagraph_max_batch: Union[int, Literal["auto"]] = "auto",
     ):
+        """Profile batches through the threshold with CUDA Graph replay, larger ones eagerly.
+
+        The default uses eager for payloads >=64 MiB per rank or batches over 512.
+        Set cudagraph_max_batch=0 for eager timing throughout. All ranks must agree.
+        """
         assert self._tuning_state is not None
         return self._tuning_state.tune(
             hiddens,
@@ -402,6 +423,7 @@ class PcieIpcAllReduceWorkspace:
             tune_group=tune_group,
             warmup=warmup,
             repeat=repeat,
+            cudagraph_max_batch=cudagraph_max_batch,
         )
 
     def destroy(self) -> None:

@@ -22,7 +22,7 @@
 // Generated from the Weave binary wait-and-clear kernel.
 // The ring reuses the existing packed-add and monotonic handshake kernels.
 // Keep this generic load/store leaf defined for every build target so CUDA
-// emits its host launch stub. Protocol admission remains SM120-only at runtime.
+// emits its host launch stub. The communicator enables this protocol jointly on SM80+.
 extern "C" {
 
 __global__ void kernel_pcie_ipc_ce_sm120_binary_wait_clear(unsigned int* __restrict__ self_flag) {
@@ -45,7 +45,7 @@ __global__ void kernel_pcie_ipc_ce_sm120_binary_wait_clear(unsigned int* __restr
     }
   }
   unsigned int cleared = 0;
-  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(self_flag), "r"(cleared) : "memory");
+  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(self_flag), "r"(cleared) : "memory");
 }
 
 }  // extern "C"

@@ -28,7 +28,6 @@ REQUIRED = {
     "pcie_comm/csrc/pcie_ipc_pipeline.cu",
     "pcie_comm/comm/pcie_ipc_lossless.py",
     "pcie_comm/csrc/pcie_ipc_lossless_ce.cu",
-    "pcie_comm/csrc/pcie_ipc_lossless_rdma.cu",
     "pcie_comm/comm/pcie_ipc_ag.py",
     "pcie_comm/comm/pcie_ipc_rs.py",
     "pcie_comm/comm/_ag_rs/module.py",

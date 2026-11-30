@@ -31,7 +31,7 @@ def test_all_reduce_tune_keys_match_prepare_shapes(tmp_path):
     ws.profile = "single-switch"
     ws.memop_supported = False
     ws.pipeline_supported = False
-    ws.rdma_signature = ()
+    ws.pipeline_signature = ()
     ws.codec_supported = True
     ws.codec_signature = ()
     ws._tune_cache = str(tmp_path / "ar.json")
@@ -128,12 +128,30 @@ def test_all_reduce_uses_shared_runtime():
     assert pcie_ipc_ar.joint_check is lifecycle.joint_check
 
 
-def test_codec_is_enabled_by_default_and_remains_a_tuning_candidate():
-    parameters = inspect.signature(PcieIpcAllReduceWorkspace).parameters
-    assert parameters["enable_codec"].default is True
-    for world in (2, 4, 8):
-        candidates = ar_tuning.candidate_tactics(world, numel=8192 * 5120, codec_supported=True)
-        assert any(tactic[0] == IpcVariant.LOSSLESS_CODEC for tactic in candidates)
+@pytest.mark.parametrize("dtype, enabled", [
+    (torch.bfloat16, True),
+    (torch.float16, False),
+])
+def test_codec_candidate_and_cached_dispatch_follow_dtype_policy(dtype, enabled):
+    assert inspect.signature(PcieIpcAllReduceWorkspace).parameters["enable_codec"].default is None
+    ws = SimpleNamespace(world_size=4, max_blocks=128, profile="single-switch",
+                         memop_supported=False, codec_supported=True)
+    adapter = ar_tuning.AllReduceTuningAdapter(ws)
+    tactic = (int(IpcVariant.LOSSLESS_CODEC), 4, 128)
+    size = 2 * (4096 + 8)
+    assert (tactic in adapter.candidate_tactics(size, dtype)) == enabled
+    assert adapter.is_launchable(tactic, size, dtype) == enabled
+
+
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_uncompressed_all_gather_can_select_ce_without_an_island_profile(world):
+    candidates = _ag_rs_tuning.candidate_configs(
+        all_gather._TUNING_SPEC, world_size=world, shard_numel=8192,
+        element_size=2, max_blocks=64, ordered_4plus4=False,
+    )
+    assert all_gather.PcieIpcAllGatherLaunchConfig(
+        1, 32, all_gather.PcieIpcAllGatherVariant.COPY_ENGINE
+    ) in candidates
 
 
 def test_envelope_tuner_selects_and_dispatches_codec_without_explicit_config(tmp_path, monkeypatch):
@@ -152,7 +170,7 @@ def test_envelope_tuner_selects_and_dispatches_codec_without_explicit_config(tmp
     ws.max_numel = 4096
     ws.memop_supported = False
     ws.pipeline_supported = False
-    ws.rdma_signature = ()
+    ws.pipeline_signature = ()
     ws.codec_supported = True
     ws.codec_signature = ()
     ws._codec = SimpleNamespace(launch=lambda inp, out, code: out.copy_(inp))

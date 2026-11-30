@@ -28,3 +28,11 @@ AG_RS_MAX_THREADS = 512
 # Existing AllReduce workspace/policy default. This is a configurable capacity,
 # not the AG/RS kernel limit or a universal CUDA grid limit.
 AR_MAX_BLOCKS = 128
+
+# Per-rank piece limits keep all codec protocol slots within the IPC metadata.
+CODEC_MAX_PIECES = {2: 64, 4: 16, 8: 4}
+TUNE_CODEC_PIECES = (1, 2, 4, 8, 16, 32, 64)
+TUNE_CODEC_GRIDS = (32, 64, 128, 256)
+
+# Narrow-exponent codecs compete in the large-shard tuner. Explicit calls also test small tails.
+NARROW_CODEC_TUNE_MIN_BYTES = 64 << 20

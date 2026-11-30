@@ -11,7 +11,14 @@ from typing import Callable, Dict, Generic, List, Optional, Protocol, Sequence, 
 import torch
 import torch.distributed as dist
 
-from ..runtime.constants import AG_RS_MAX_BLOCKS, AG_RS_MAX_THREADS, PACK_BYTES
+from ..runtime.constants import (
+    AG_RS_MAX_BLOCKS,
+    AG_RS_MAX_THREADS,
+    NARROW_CODEC_TUNE_MIN_BYTES,
+    PACK_BYTES,
+    TUNE_CODEC_GRIDS,
+    TUNE_CODEC_PIECES,
+)
 from ..tuning import (
     TUNE_REPEAT as PCIE_IPC_TUNE_REPEAT,
     TUNE_WARMUP as PCIE_IPC_TUNE_WARMUP,
@@ -19,6 +26,7 @@ from ..tuning import (
     EnvelopeTuningState,
     Tactic,
 )
+from ..tuning.state import LARGE_EAGER_BYTES
 from ..tuning_data import TUNING_DATA_VERSION, floating_initializer, reduction_matches
 
 PCIE_IPC_TUNE_BLOCKS: Tuple[int, ...] = (
@@ -64,6 +72,8 @@ class PcieIpcCollectiveTuningSpec(Generic[_ConfigT, _VariantT]):
     fixed_configs: Tuple[_ConfigT, ...]
     is_launchable: Callable[[int, _ConfigT, int, bool], bool]
     reduction: bool = False
+    codec_variants: Tuple[_VariantT, ...] = ()
+    large_codec_variants: Tuple[_VariantT, ...] = ()
 
 
 def default_cache_path(
@@ -105,6 +115,7 @@ def candidate_configs(
     element_size: int,
     max_blocks: int,
     ordered_4plus4: bool = False,
+    codec_supported: bool = False,
     blocks: Tuple[int, ...] = PCIE_IPC_TUNE_BLOCKS,
     threads: Tuple[int, ...] = PCIE_IPC_TUNE_THREADS,
 ) -> Tuple[_ConfigT, ...]:
@@ -134,6 +145,15 @@ def candidate_configs(
         for config in spec.fixed_configs
         if spec.is_launchable(world_size, config, max_blocks, ordered_4plus4)
     )
+    if codec_supported and element_size == 2:
+        for variant in spec.codec_variants:
+            if variant in spec.large_codec_variants and payload_bytes < NARROW_CODEC_TUNE_MIN_BYTES:
+                continue
+            for pieces in TUNE_CODEC_PIECES:
+                for grid in TUNE_CODEC_GRIDS:
+                    config = spec.config_type(pieces, grid, variant)
+                    if spec.is_launchable(world_size, config, max_blocks, ordered_4plus4):
+                        configs.append(config)
     return tuple(dict.fromkeys(configs))
 
 
@@ -190,7 +210,7 @@ class CollectiveEnvelopeAdapter(Generic[_ConfigT, _VariantT]):
 
     def workspace_signature(self, dtype: torch.dtype) -> Tuple:
         ws = self._ws
-        return (
+        signature = (
             self._spec.version,
             self._spec.cache_stem,
             ws.world_size,
@@ -201,6 +221,12 @@ class CollectiveEnvelopeAdapter(Generic[_ConfigT, _VariantT]):
             str(dtype),
             TUNING_DATA_VERSION,
         )
+        if self._spec.codec_variants:
+            signature += (self._codec_enabled(dtype),)
+        return signature
+
+    def _codec_enabled(self, dtype: torch.dtype) -> bool:
+        return dtype == torch.bfloat16 and getattr(self._ws, "codec_supported", False)
 
     def workspace_cover_prefix(self) -> Tuple:
         return self.workspace_signature(self._ws.dtype)
@@ -227,6 +253,8 @@ class CollectiveEnvelopeAdapter(Generic[_ConfigT, _VariantT]):
         return None if seed is None else config_to_tactic(seed)
 
     def candidate_tactics(self, payload_bytes: int, dtype: torch.dtype) -> Tuple[Tactic, ...]:
+        if payload_bytes % PACK_BYTES:
+            return ()
         ws = self._ws
         shard_numel = payload_bytes // ws.element_size
         configs = candidate_configs(
@@ -236,6 +264,7 @@ class CollectiveEnvelopeAdapter(Generic[_ConfigT, _VariantT]):
             element_size=ws.element_size,
             max_blocks=ws.max_blocks,
             ordered_4plus4=ws.ordered_4plus4,
+            codec_supported=self._codec_enabled(dtype),
         )
         return tuple(config_to_tactic(c) for c in configs)
 
@@ -247,6 +276,10 @@ class CollectiveEnvelopeAdapter(Generic[_ConfigT, _VariantT]):
         except (TypeError, ValueError):
             return False
         ws = self._ws
+        if config.variant in self._spec.large_codec_variants and payload_bytes < NARROW_CODEC_TUNE_MIN_BYTES:
+            return False
+        if config.variant in self._spec.codec_variants and not self._codec_enabled(dtype):
+            return False
         return self._spec.is_launchable(ws.world_size, config, ws.max_blocks, ws.ordered_4plus4)
 
     def tactic_to_config(self, tactic: Tactic) -> _ConfigT:
@@ -280,7 +313,7 @@ class CollectiveEnvelopeAdapter(Generic[_ConfigT, _VariantT]):
     ) -> bool:
         if self._spec.reduction:
             return bool(reduction_matches(out, reference, absolute_sum, self._ws.world_size))
-        return bool(torch.equal(out, reference))
+        return torch.equal(out.view(torch.uint8), reference.view(torch.uint8))
 
     def launch(self, inp: torch.Tensor, out: torch.Tensor, tactic: Tactic) -> None:
         self._ws._launch(inp, out, tactic_to_config(self._spec, tactic))
@@ -302,6 +335,7 @@ class PcieIpcCollectiveTuningState(Generic[_ConfigT, _VariantT]):
         *,
         tune_batches: Optional[Sequence[int]] = None,
         tune_cache: Optional[str] = None,
+        tune_mode: str = "graph",
     ) -> None:
         self.workspace = workspace
         self.spec = spec
@@ -311,18 +345,31 @@ class PcieIpcCollectiveTuningState(Generic[_ConfigT, _VariantT]):
             workspace.dtype,
             workspace.placement_fingerprint,
         )
+        modes = {"graph": None, "eager": 0, "auto": LARGE_EAGER_BYTES}
+        workspace._joint_check(
+            {
+                "tune_mode": tune_mode,
+                "error": (
+                    None
+                    if isinstance(tune_mode, str) and tune_mode in modes
+                    else "tune_mode must be 'auto', 'graph' or 'eager'"
+                ),
+            },
+            "validating the timing mode",
+        )
         self.adapter = CollectiveEnvelopeAdapter(workspace, spec)
         self._state = EnvelopeTuningState(
             self.adapter,
             cache_path=cache_path,
             tune_batches=tune_batches,
             warn_untuned=False,
+            eager_from_bytes=modes[tune_mode],
         )
         self.tune_batches = self._state.tune_batches
         self.cache_path = self._state.cache_path
 
-    def tuning_envelope(self) -> Optional[CompiledEnvelope]:
-        return self._state.tuning_envelope(self.workspace.dtype)
+    def tuning_envelope(self, *, payload_bytes: Optional[int] = None) -> Optional[CompiledEnvelope]:
+        return self._state.tuning_envelope(self.workspace.dtype, payload_bytes=payload_bytes)
 
     def tuned_launch_config(self, inp: torch.Tensor) -> Optional[_ConfigT]:
         seed = self.workspace.launch_config(inp)

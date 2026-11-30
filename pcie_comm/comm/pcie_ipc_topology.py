@@ -14,12 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional
 
 import torch
 from torch.distributed import ProcessGroup
 
+from ._ag_rs.topology import classify_pcie_ipc_islands
 from .runtime.topology import (
     PcieIpcTopologyEvidence,
     collect_pcie_ipc_topology,
@@ -66,6 +67,7 @@ class PcieIpcRankTopology:
 class PcieIpcProfileDecision:
     profile: str
     reason: str
+    ordered_4plus4: bool = False
 
 
 def _profile_links(topology: PcieIpcTopologyEvidence) -> PcieIpcRankTopology:
@@ -164,4 +166,7 @@ def resolve_pcie_ipc_profile(
     every rank reaches the same decision from the same evidence.
     """
     gathered = collect_pcie_ipc_topology(group, device)
-    return decide_pcie_ipc_profile(requested, [_profile_links(t) for t in gathered])
+    decision = decide_pcie_ipc_profile(requested, [_profile_links(t) for t in gathered])
+    if len(gathered) == 8:
+        return replace(decision, ordered_4plus4=classify_pcie_ipc_islands(gathered).ordered_4plus4)
+    return decision

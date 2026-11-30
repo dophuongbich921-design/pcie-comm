@@ -17,14 +17,17 @@ from ._ag_rs.workspace import PCIE_IPC_MAX_BLOCKS, _PcieIpcWorkspace
 from .pcie_ipc_ag_policy import (
     PcieIpcAllGatherLaunchConfig,
     PcieIpcAllGatherVariant,
+    _CODEC_VARIANTS,
+    _RELAY_VARIANTS,
     _is_launchable,
     get_pcie_ipc_all_gather_launch_config,
 )
+from .pcie_ipc_lossless import _TunableLosslessAllGatherWorkspace
 from .tuning import CompiledEnvelope
 
 _TUNING_SPEC = PcieIpcCollectiveTuningSpec(
     cache_stem="pcie_ipc_all_gather",
-    version=6,
+    version=12,
     config_type=PcieIpcAllGatherLaunchConfig,
     variant_type=PcieIpcAllGatherVariant,
     grid_variants=(
@@ -33,6 +36,8 @@ _TUNING_SPEC = PcieIpcCollectiveTuningSpec(
     ),
     fixed_configs=(PcieIpcAllGatherLaunchConfig(1, 32, PcieIpcAllGatherVariant.COPY_ENGINE),),
     is_launchable=_is_launchable,
+    codec_variants=_CODEC_VARIANTS,
+    large_codec_variants=(PcieIpcAllGatherVariant.LOSSLESS_ROTATING_RING_3BIT,),
 )
 
 
@@ -42,6 +47,11 @@ class PcieIpcAllGatherWorkspace(_PcieIpcWorkspace):
     ``max_numel`` is the largest rank-local **input** shard, not the gathered
     output size. Input has shape ``[local_rows, hidden]`` and output is
     rank-major with shape ``[world_size * local_rows, hidden]``.
+    BF16 tuning compares raw transport with compressed ring, recursive doubling and the relay and rotating-ring schedules on ordered TP8.
+    Set ``enable_codec=False`` to omit the shared codec slab.
+    ``tune_mode="eager"`` times direct launches, including host submission, and
+    loads eager-measured tactics. ``"graph"`` measures CUDA Graph replay.
+    ``"auto"`` measures shards below 64 MiB with graphs and larger shards eagerly.
     """
 
     def __init__(
@@ -52,7 +62,11 @@ class PcieIpcAllGatherWorkspace(_PcieIpcWorkspace):
         max_blocks: int = PCIE_IPC_MAX_BLOCKS,
         tune_batches: Optional[Sequence[int]] = None,
         tune_cache: Optional[str] = None,
+        *,
+        enable_codec: Optional[bool] = None,
+        tune_mode: str = "auto",
     ) -> None:
+        self._codec = None
         super().__init__(
             group=group,
             max_numel=max_numel,
@@ -63,18 +77,39 @@ class PcieIpcAllGatherWorkspace(_PcieIpcWorkspace):
             workspace_size_name="all_gather_workspace_size",
             init_name="all_gather_init",
             dispose_name="all_gather_dispose",
-            layout_uses_ordered_4plus4=True,
+            has_copy_engine=True,
         )
         try:
+            valid_option = enable_codec is None or isinstance(enable_codec, bool)
+            self._joint_check(
+                {
+                    "error": None if valid_option else "enable_codec must be bool or None",
+                    "enable_codec": enable_codec,
+                },
+                "configuring AllGather codec",
+            )
+            if dtype == torch.bfloat16 and enable_codec is not False:
+                self._codec = _TunableLosslessAllGatherWorkspace(group, max_numel)
             self._tuning_state = PcieIpcCollectiveTuningState(
                 self,
                 _TUNING_SPEC,
                 tune_batches=tune_batches,
                 tune_cache=tune_cache,
+                tune_mode=tune_mode,
             )
         except Exception:
             self.destroy()
             raise
+
+    @property
+    def codec_supported(self) -> bool:
+        return self._codec is not None
+
+    def destroy(self) -> None:
+        if self._codec is not None:
+            self._codec.destroy()
+            self._codec = None
+        super().destroy()
 
     def launch_config(self, inp: torch.Tensor) -> Optional[PcieIpcAllGatherLaunchConfig]:
         if not self._supports_input(inp):
@@ -92,8 +127,12 @@ class PcieIpcAllGatherWorkspace(_PcieIpcWorkspace):
     def supports(self, inp: torch.Tensor) -> bool:
         return self.launch_config(inp) is not None
 
-    def tuning_envelope(self) -> Optional[CompiledEnvelope]:
-        return self._tuning_state.tuning_envelope()
+    def tuning_envelope(self, *, payload_bytes: Optional[int] = None) -> Optional[CompiledEnvelope]:
+        """Return the timing envelope for a rank-local shard size.
+
+        With no size, prefer the graph envelope if both modes are populated.
+        """
+        return self._tuning_state.tuning_envelope(payload_bytes=payload_bytes)
 
     def tuned_launch_config(self, inp: torch.Tensor) -> Optional[PcieIpcAllGatherLaunchConfig]:
         return self._tuning_state.tuned_launch_config(inp)
@@ -145,6 +184,8 @@ class PcieIpcAllGatherWorkspace(_PcieIpcWorkspace):
             )
         elif not isinstance(config, PcieIpcAllGatherLaunchConfig):
             raise TypeError("config must be a PcieIpcAllGatherLaunchConfig")
+        elif config.variant in _CODEC_VARIANTS and not self.codec_supported:
+            raise ValueError("BF16 AllGather codec is not enabled for this workspace")
         elif not _is_launchable(
             self.world_size,
             config,
@@ -170,6 +211,30 @@ class PcieIpcAllGatherWorkspace(_PcieIpcWorkspace):
         out: torch.Tensor,
         config: PcieIpcAllGatherLaunchConfig,
     ) -> None:
+        # All transports produce output in source-rank order.
+        #   0..2 -> raw bytes (SM push, SM recursive doubling, or CE)
+        #   3    -> compressed CE ring      -> decode into out[owner]
+        #   4    -> compressed CE doubling  -> decode into out[owner]
+        #   5..6 -> compressed island relay with one or two bridge pairs
+        #   7    -> one rotating cross-island sender per island
+        #   8    -> same rotating edge schedule with the 3-bit encoder
+        # All compressed schedules share the ring-sized workspace. The low seven bits
+        # of code hold the piece count. The remaining bits hold the decode grid size.
+        if config.variant in _CODEC_VARIANTS:
+            assert self._codec is not None
+            code = config.blocks + 128 * config.threads
+            if config.variant == PcieIpcAllGatherVariant.LOSSLESS_RING:
+                self._codec.launch_ring(inp, out, code)
+            elif config.variant == PcieIpcAllGatherVariant.LOSSLESS_ROTATING_RING:
+                self._codec.launch_rotating_ring(inp, out, code)
+            elif config.variant == PcieIpcAllGatherVariant.LOSSLESS_ROTATING_RING_3BIT:
+                self._codec.launch_rotating_ring_narrow(inp, out, code)
+            elif config.variant in _RELAY_VARIANTS:
+                two = config.variant == PcieIpcAllGatherVariant.LOSSLESS_RELAY_TWO
+                self._codec.launch_relay(inp, out, code, two)
+            else:
+                self._codec.launch(inp, out, code)
+            return
         get_pcie_ipc_ag_rs_module().all_gather(
             self.handle,
             inp,

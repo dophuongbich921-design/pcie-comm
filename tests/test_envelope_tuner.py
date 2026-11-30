@@ -121,7 +121,7 @@ def test_zero_arg_and_max_bytes_tune_work_for_ar_ag_and_rs(tmp_path, monkeypatch
     ws_ar.max_numel = 256 * 1024
     ws_ar.memop_supported = False
     ws_ar.pipeline_supported = True
-    ws_ar.rdma_signature = ("ce-ipc-v1",)
+    ws_ar.pipeline_signature = ("ce-ipc-v2",)
     ws_ar.codec_supported = True
     ws_ar.codec_signature = ()
     ws_ar._tune_cache = str(tmp_path / "ar_unified.json")
@@ -225,7 +225,7 @@ def test_legacy_v1_cache_file_upgrades_cleanly_without_crashing(tmp_path):
         max_numel=4096,
         memop_supported=False,
         pipeline_supported=False,
-        rdma_signature=(),
+        pipeline_signature=(),
         codec_supported=False,
         codec_signature=(),
         _joint_check=lambda *a, **kw: None,

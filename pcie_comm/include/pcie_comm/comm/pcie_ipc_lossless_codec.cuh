@@ -18,25 +18,16 @@ __device__ inline unsigned warp_sum(unsigned x) {
   return x;
 }
 
-__global__ void pack(const uint16_t* input, uint8_t* packed, int32_t* valid, int piece_blocks) {
-  // A piece that already failed compression will take the raw branch. Atomic
-  // relaxed load matches the GPU-scope atomicExch writers; no packing is needed.
-  __shared__ unsigned piece_enabled;
-  if (threadIdx.x == 0) {
-    unsigned enabled;
-    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
-                 : "=r"(enabled)
-                 : "l"(valid + blockIdx.x / piece_blocks)
-                 : "memory");
-    piece_enabled = enabled;
-  }
-  __syncthreads();
-  if (!piece_enabled)
-    return;  // CTA-uniform even if another CTA rejects the piece.
+// Compact format stores 256 BF16 elements (512 B) in one 396 B record.
+//   [4 B header][256 B signs and mantissas][128 B of 4-bit exponent codes][8 B exceptions]
+// Code 0 preserves exponent zero. Codes 1..14 index the exponent window.
+// Code 15 restores the exponent from a (position, exponent) entry. More than
+// four exceptions in a block clear the piece's compact flag to trigger a lossless fallback.
+__device__ inline void pack_block(const uint16_t* input, uint8_t* dst, int32_t* valid) {
   unsigned t = threadIdx.x, lane = t & 31, warp = t >> 5;
-  uint16_t word = input[size_t(blockIdx.x) * 256 + t];
+  uint16_t word = input[t];
   unsigned exponent = (word >> 7) & 255;
-  __shared__ unsigned maxima[8], statistics[8], counts[8], base, total;
+  __shared__ unsigned maxima[8], statistics[8], counts[8], base;
   __shared__ unsigned candidate_counts[2][8], alternate, adaptive;
   __shared__ uint8_t codes[256];
   unsigned m = warp_max(exponent == 255 ? 0 : exponent);
@@ -92,7 +83,6 @@ __global__ void pack(const uint16_t* input, uint8_t* packed, int32_t* valid, int
   unsigned prefix = __popc(mask & ((1u << lane) - 1));
   for (unsigned w = 0; w < warp; ++w)
     prefix += counts[w];
-  uint8_t* dst = packed + size_t(blockIdx.x) * kBytes;
   dst[4 + t] = uint8_t((word & 127u) | ((word >> 8) & 128u));
   if (t < 128)
     dst[260 + t] = codes[2 * t] | (codes[2 * t + 1] << 4);
@@ -102,13 +92,25 @@ __global__ void pack(const uint16_t* input, uint8_t* packed, int32_t* valid, int
     unsigned n = 0;
     for (int w = 0; w < 8; ++w)
       n += counts[w];
-    total = n;
     dst[0] = uint8_t(base);
     dst[1] = uint8_t(min(n, 255u));
     dst[2] = dst[3] = 0;
     if (n > kExceptions)
-      atomicExch(valid + blockIdx.x / piece_blocks, 0);
+      atomicExch(valid, 0);
   }
+}
+
+__global__ void pack(const uint16_t* input, uint8_t* packed, int32_t* valid, int piece_blocks) {
+  auto* piece = valid + blockIdx.x / piece_blocks;
+  __shared__ unsigned enabled;
+  if (threadIdx.x == 0) {
+    unsigned value;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(value) : "l"(piece) : "memory");
+    enabled = value;
+  }
+  __syncthreads();
+  if (enabled)
+    pack_block(input + size_t(blockIdx.x) * kElements, packed + size_t(blockIdx.x) * kBytes, piece);
 }
 
 __device__ inline uint16_t decode(const uint8_t* block, unsigned lane) {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -14,7 +15,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.distributed as dist
 
-from .crossover import search_envelope
+from .crossover import align_up, search_envelope
 from .envelope import CompiledEnvelope, Tactic
 from .profiler import (
     TUNE_REPEAT,
@@ -24,7 +25,60 @@ from .profiler import (
     profile_payload,
 )
 
-ENVELOPE_CACHE_FORMAT_VERSION = 2
+LARGE_EAGER_BYTES = 64 << 20
+_AUTO_CUDAGRAPH_MAX_BATCH = 512
+ENVELOPE_CACHE_FORMAT_VERSION = 3
+_BYTES_ONLY = object()
+
+
+@dataclass(frozen=True)
+class _BatchEnvelopes:
+    cudagraph_max_batch: int
+    graph: Optional[CompiledEnvelope]
+    eager: Optional[CompiledEnvelope]
+    eager_from_bytes: Optional[int] = None
+
+    def for_batch(
+        self, batch: Optional[int], payload_bytes: Optional[int]
+    ) -> Optional[CompiledEnvelope]:
+        if (
+            self.eager_from_bytes is not None
+            and payload_bytes is not None
+            and payload_bytes >= self.eager_from_bytes
+        ):
+            return self.eager
+        if batch is None:
+            return self.graph or self.eager
+        return self.graph if batch <= self.cudagraph_max_batch else self.eager
+
+    def to_dict(self) -> dict:
+        return {
+            "cudagraph_max_batch": self.cudagraph_max_batch,
+            "eager_from_bytes": self.eager_from_bytes,
+            "graph": self.graph.to_dict() if self.graph else None,
+            "eager": self.eager.to_dict() if self.eager else None,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict):
+        limit = raw["cudagraph_max_batch"]
+        if type(limit) is not int or limit < 0 or (raw["graph"] is None and raw["eager"] is None):
+            raise ValueError("invalid batch timing policy in tuning cache")
+        eager_from_bytes = raw.get("eager_from_bytes")
+        if eager_from_bytes is not None and (
+            type(eager_from_bytes) is not int or eager_from_bytes < 0
+        ):
+            raise ValueError("invalid eager byte boundary in tuning cache")
+        # Earlier large-only auto fits stored zero after suppressing the graph
+        # fit. Explicit eager-only entries have no byte boundary.
+        if eager_from_bytes is not None and limit == 0:
+            limit = _AUTO_CUDAGRAPH_MAX_BATCH
+        return cls(
+            limit,
+            CompiledEnvelope.from_dict(raw["graph"]) if raw["graph"] is not None else None,
+            CompiledEnvelope.from_dict(raw["eager"]) if raw["eager"] is not None else None,
+            eager_from_bytes,
+        )
 
 
 def _environment_metadata() -> Dict[str, str]:
@@ -64,11 +118,13 @@ class EnvelopeTuningState:
         cache_path: str,
         tune_batches: Optional[Sequence[int]] = None,
         warn_untuned: bool = False,
+        eager_from_bytes: Optional[int] = None,
     ) -> None:
         self.adapter = adapter
-        self._envelopes: Dict[str, CompiledEnvelope] = {}
+        self._eager_from_bytes = eager_from_bytes
+        self._envelopes: Dict[str, CompiledEnvelope | _BatchEnvelopes] = {}
         self._dirty_envelopes: Dict[str, dict] = {}
-        self._resolved: Dict[Tuple[int, torch.dtype], object] = {}
+        self._resolved: Dict[Tuple[int, torch.dtype, Optional[int]], object] = {}
         self.cache_exists = False
         self._warn_untuned = warn_untuned
         self._warned_untuned = False
@@ -96,14 +152,17 @@ class EnvelopeTuningState:
                 "error": error,
                 "tune_batches": self.tune_batches,
                 "tune_cache": self.cache_path,
+                "eager_from_bytes": eager_from_bytes,
             },
             "validating tuning arguments",
         )
         self._load()
 
-    def signature_key(self, dtype: Optional[torch.dtype] = None) -> str:
+    def signature_key(self, dtype: Optional[torch.dtype] = None, *, eager: bool = False) -> str:
         target_dtype = dtype or self.adapter.default_dtype
-        return json.dumps(self.adapter.workspace_signature(target_dtype), separators=(",", ":"))
+        signature = self.adapter.workspace_signature(target_dtype)
+        # The untagged signature is the historical cache of graph measurements.
+        return json.dumps((*signature, "eager") if eager else signature, separators=(",", ":"))
 
     def covers_workspace(self) -> bool:
         """Whether any loaded envelope matches this workspace's hardware/capability prefix."""
@@ -115,15 +174,27 @@ class EnvelopeTuningState:
                     return True
         return False
 
-    def tuning_envelope(self, dtype: Optional[torch.dtype] = None) -> Optional[CompiledEnvelope]:
+    def tuning_envelope(
+        self,
+        dtype: Optional[torch.dtype] = None,
+        *,
+        batch: Optional[int] = None,
+        payload_bytes: Optional[int] = None,
+    ) -> Optional[CompiledEnvelope]:
         """Return the compiled lower envelope for ``dtype``, or ``None`` if untuned."""
-        return self._envelopes.get(self.signature_key(dtype))
+        threshold = self._eager_from_bytes
+        eager = threshold is not None and (payload_bytes or 0) >= threshold
+        entry = self._envelopes.get(self.signature_key(dtype, eager=eager))
+        if entry is None and payload_bytes is None and threshold is not None and threshold > 0:
+            # A byte-free report on a large-only fit should show its eager envelope.
+            entry = self._envelopes.get(self.signature_key(dtype, eager=True))
+        return entry.for_batch(batch, payload_bytes) if isinstance(entry, _BatchEnvelopes) else entry
 
     def _load(self) -> None:
         error: Optional[str] = None
         digest = ""
         exists = os.path.isfile(self.cache_path)
-        loaded: Dict[str, CompiledEnvelope] = {}
+        loaded: Dict[str, CompiledEnvelope | _BatchEnvelopes] = {}
         if exists:
             try:
                 raw = Path(self.cache_path).read_bytes()
@@ -131,12 +202,16 @@ class EnvelopeTuningState:
                 payload = json.loads(raw)
                 if not isinstance(payload, dict):
                     raise ValueError("tuning cache root must be a JSON object")
-                if payload.get("format_version") == ENVELOPE_CACHE_FORMAT_VERSION:
+                if payload.get("format_version") in (2, ENVELOPE_CACHE_FORMAT_VERSION):
                     envelopes = payload.get("envelopes")
                     if not isinstance(envelopes, dict):
                         raise ValueError("tuning cache 'envelopes' must be an object")
                     for key, value in envelopes.items():
-                        loaded[str(key)] = CompiledEnvelope.from_dict(value)
+                        loaded[str(key)] = (
+                            _BatchEnvelopes.from_dict(value)
+                            if "cudagraph_max_batch" in value
+                            else CompiledEnvelope.from_dict(value)
+                        )
                 # Older pre-envelope cache formats are ignored cleanly as a soft miss
                 # and upgraded atomically on the next tune() run.
             except Exception as exc:
@@ -167,7 +242,7 @@ class EnvelopeTuningState:
                         existing = json.loads(Path(cache_path).read_bytes())
                         if (
                             isinstance(existing, dict)
-                            and existing.get("format_version") == ENVELOPE_CACHE_FORMAT_VERSION
+                            and existing.get("format_version") in (2, ENVELOPE_CACHE_FORMAT_VERSION)
                             and isinstance(existing.get("envelopes"), dict)
                         ):
                             envelopes.update(existing["envelopes"])
@@ -214,13 +289,13 @@ class EnvelopeTuningState:
                 stacklevel=4,
             )
 
-    def resolve_bytes(self, payload_bytes: int, dtype: torch.dtype, seed_config):
-        cache_key = (payload_bytes, dtype)
+    def resolve_bytes(self, payload_bytes: int, dtype: torch.dtype, seed_config, *, batch=None):
+        cache_key = (payload_bytes, dtype, batch)
         cached = self._resolved.get(cache_key)
         if cached is not None:
             return cached
 
-        envelope = self._envelopes.get(self.signature_key(dtype))
+        envelope = self.tuning_envelope(dtype, batch=batch, payload_bytes=payload_bytes)
         if envelope is None:
             self._maybe_warn_untuned()
             self._resolved[cache_key] = seed_config
@@ -241,11 +316,11 @@ class EnvelopeTuningState:
         self._resolved[cache_key] = config
         return config
 
-    def tuned_launch_config(self, inp: torch.Tensor, seed_config):
+    def tuned_launch_config(self, inp: torch.Tensor, seed_config, *, batch=None):
         if seed_config is None:
             return None
         payload_bytes = self.adapter.characteristic_bytes(inp)
-        return self.resolve_bytes(payload_bytes, inp.dtype, seed_config)
+        return self.resolve_bytes(payload_bytes, inp.dtype, seed_config, batch=batch)
 
     def clear_runtime_cache(self) -> None:
         self._resolved.clear()
@@ -261,16 +336,18 @@ class EnvelopeTuningState:
         tune_group=None,
         warmup: int = TUNE_WARMUP,
         repeat: int = TUNE_REPEAT,
+        cudagraph_max_batch=_BYTES_ONLY,
     ):
         """Fit the 1D payload lower envelope via anchor sweep + crossover bisection.
 
         When ``hiddens`` is omitted, tunes across ``[min_bytes, max_bytes]``
         (defaulting to the full workspace capacity) and returns
         ``{payload_bytes: config}`` at every measured payload point.
-        When ``hiddens`` is given, runs a single 1D envelope fit and returns
+        When ``hiddens`` is given, projects the measured envelopes onto shapes and returns
         ``{(batch, hidden): config}`` for backward compatibility.
         """
         error: Optional[str] = None
+        batch_eager_from_bytes = None
         target_dtype = dtype or self.adapter.default_dtype
         hidden_values: Optional[Tuple[int, ...]] = None
         target_path = ""
@@ -331,6 +408,13 @@ class EnvelopeTuningState:
 
             lo_req = default_lo if min_bytes is None else int(min_bytes)
             hi_req = default_hi if max_bytes is None else int(max_bytes)
+            if isinstance(cudagraph_max_batch, str) and cudagraph_max_batch == "auto":
+                batch_eager_from_bytes = LARGE_EAGER_BYTES
+                cudagraph_max_batch = _AUTO_CUDAGRAPH_MAX_BATCH
+            if cudagraph_max_batch is not _BYTES_ONLY and (
+                type(cudagraph_max_batch) is not int or cudagraph_max_batch < 0
+            ):
+                raise ValueError("cudagraph_max_batch must be a nonnegative integer")
             if lo_req <= 0 or hi_req <= 0 or lo_req > hi_req:
                 raise ValueError(f"invalid tuning byte range [{lo_req}, {hi_req}]")
             if hi_req > capacity_bytes:
@@ -344,6 +428,10 @@ class EnvelopeTuningState:
             {
                 "error": error,
                 "hiddens": hidden_values,
+                "batch_eager_from_bytes": batch_eager_from_bytes,
+                "cudagraph_max_batch": None
+                if cudagraph_max_batch is _BYTES_ONLY
+                else cudagraph_max_batch,
                 "dtype": str(target_dtype),
                 "min_bytes": lo_req,
                 "max_bytes": hi_req,
@@ -361,52 +449,118 @@ class EnvelopeTuningState:
         elem_size = self.adapter.elem_size_for(target_dtype)
         sampled_winners: Dict[int, object] = {}
 
-        def _measure(
-            payload_bytes: int,
-            contenders: Optional[Sequence[Tactic]],
-            extra_keep: Sequence[Tactic],
-        ) -> Dict[Tactic, int]:
-            timings = profile_payload(
-                self.adapter,
-                payload_bytes,
-                target_dtype,
-                warmup=warmup,
-                repeat=repeat,
-                tune_group=tune_group,
-                contenders=contenders,
-                extra_keep=extra_keep,
-            )
-            if timings:
-                best_tactic = min(timings, key=lambda t: (timings[t], t))
-                sampled_winners[payload_bytes] = self.adapter.tactic_to_config(best_tactic)
-            return timings
+        def fit(lo, hi, use_cuda_graph, points):
+            def measure(payload_bytes, contenders, extra_keep):
+                timings = profile_payload(
+                    self.adapter,
+                    payload_bytes,
+                    target_dtype,
+                    warmup=warmup,
+                    repeat=repeat,
+                    tune_group=tune_group,
+                    contenders=contenders,
+                    extra_keep=extra_keep,
+                    use_cuda_graph=use_cuda_graph,
+                )
+                if timings:
+                    best = min(timings, key=lambda t: (timings[t], t))
+                    # The byte-only report uses the graph winner where both modes were measured.
+                    sampled_winners.setdefault(payload_bytes, self.adapter.tactic_to_config(best))
+                return timings
 
-        try:
-            envelope = search_envelope(
-                min_bytes=lo_req,
-                max_bytes=hi_req,
+            return search_envelope(
+                min_bytes=lo,
+                max_bytes=hi,
                 base_divisor=self.adapter.base_divisor_bytes,
                 max_divisor=self.adapter.max_divisor_bytes(target_dtype),
                 divisor_fn=lambda t: self.adapter.divisor_bytes(t, elem_size),
-                measure_fn=_measure,
-                extra_bytes=extra_points,
+                measure_fn=measure,
+                extra_bytes=points,
             )
+
+        fitted = {}
+        try:
+            if cudagraph_max_batch is _BYTES_ONLY:
+                # Disjoint fits prevent interpolation or finalist pruning across timing modes.
+                boundary = self._eager_from_bytes
+                graph_hi = hi_req if boundary is None else min(hi_req, boundary - 1)
+                align = self.adapter.base_divisor_bytes
+                if align_up(lo_req, align) <= graph_hi:
+                    fitted[self.signature_key(target_dtype)] = fit(
+                        lo_req, graph_hi, True, extra_points
+                    )
+                if boundary is not None and align_up(max(lo_req, boundary), align) <= hi_req:
+                    fitted[self.signature_key(target_dtype, eager=True)] = fit(
+                        max(lo_req, boundary), hi_req, False, extra_points
+                    )
+                if not fitted:
+                    raise ValueError("no aligned payload in the requested tuning range")
+            else:
+                # A payload can represent small or large batches at different hidden widths.
+                # Fit overlapping byte ranges independently and keep the boundary out of the fit.
+                align = self.adapter.base_divisor_bytes
+                graph_hi = (
+                    hi_req
+                    if hidden_values is None
+                    else min(hi_req, cudagraph_max_batch * max(hidden_values) * elem_size)
+                )
+                eager_lo = max(
+                    lo_req, (cudagraph_max_batch + 1) * min(hidden_values or (1,)) * elem_size
+                )
+                if batch_eager_from_bytes is not None:
+                    graph_hi = min(graph_hi, batch_eager_from_bytes - 1)
+                    eager_lo = max(lo_req, min(eager_lo, batch_eager_from_bytes))
+                graph = eager = None
+                if cudagraph_max_batch > 0 and align_up(lo_req, align) <= graph_hi:
+                    graph = fit(
+                        lo_req,
+                        graph_hi,
+                        True,
+                        [
+                            self.adapter.shape_to_bytes(b, h, target_dtype)
+                            for b, h in report_pairs
+                            if b <= cudagraph_max_batch
+                        ],
+                    )
+                if align_up(eager_lo, align) <= hi_req:
+                    eager = fit(
+                        eager_lo,
+                        hi_req,
+                        False,
+                        [
+                            self.adapter.shape_to_bytes(b, h, target_dtype)
+                            for b, h in report_pairs
+                            if b > cudagraph_max_batch or (
+                                batch_eager_from_bytes is not None
+                                and self.adapter.shape_to_bytes(b, h, target_dtype)
+                                >= batch_eager_from_bytes
+                            )
+                        ],
+                    )
+                if graph is None and eager is None:
+                    raise ValueError(
+                        "no admissible payload size fits the requested batch and byte ranges"
+                    )
+                key = self.signature_key(target_dtype)
+                if batch_eager_from_bytes is not None:
+                    # Retuning only one timing domain must preserve the other
+                    # domain's independently measured fit (or its seed fallback).
+                    prior = self._envelopes.get(key)
+                    if isinstance(prior, _BatchEnvelopes):
+                        graph = graph or prior.graph
+                        eager = eager or prior.eager
+                    elif graph is None:
+                        graph = prior  # pre-batch, graph-only cache entry
+                fitted[key] = _BatchEnvelopes(
+                    cudagraph_max_batch, graph, eager, batch_eager_from_bytes
+                )
         finally:
             if self.adapter.device.type == "cuda":
                 torch.cuda.synchronize(self.adapter.device)
             self.adapter.rebind_stream()
 
-        sig_key = self.signature_key(target_dtype)
-        self._envelopes[sig_key] = envelope
+        self._envelopes.update(fitted)
         self.clear_runtime_cache()
-
-        envelope_dict = {
-            "collective": self.adapter.collective_name,
-            "world_size": self.adapter.world_size,
-            "dtype": str(target_dtype),
-            "elem_size": elem_size,
-            **envelope.to_dict(),
-        }
 
         _barrier(self.adapter.group)
         if self.adapter.device.type == "cuda" and (warmup < TUNE_WARMUP or repeat < TUNE_REPEAT):
@@ -419,7 +573,14 @@ class EnvelopeTuningState:
                     stacklevel=2,
                 )
         else:
-            self._dirty_envelopes[sig_key] = envelope_dict
+            for key, envelope in fitted.items():
+                self._dirty_envelopes[key] = {
+                    "collective": self.adapter.collective_name,
+                    "world_size": self.adapter.world_size,
+                    "dtype": str(target_dtype),
+                    "elem_size": elem_size,
+                    **envelope.to_dict(),
+                }
             self._save(target_path)
         _barrier(self.adapter.group)
 
@@ -430,7 +591,12 @@ class EnvelopeTuningState:
                 seed_t = self.adapter.seed_tactic(s, target_dtype)
                 assert seed_t is not None
                 seed_cfg = self.adapter.tactic_to_config(seed_t)
-                results[(b, h)] = self.resolve_bytes(s, target_dtype, seed_cfg)
+                results[(b, h)] = self.resolve_bytes(
+                    s,
+                    target_dtype,
+                    seed_cfg,
+                    batch=b if cudagraph_max_batch is not _BYTES_ONLY else None,
+                )
             return results
 
         return dict(sorted(sampled_winners.items()))

@@ -7,15 +7,16 @@
 
 #include <cuda.h>
 
+#include "pcie_ipc_all_reduce.cuh"
 #include "pcie_ipc_ce_sm120.cuh"
 
 namespace pcie_comm {
 namespace comm {
 namespace pcie_ipc {
 
-// Per-rank allocation: 2*(world_size-1) cache-line-separated flags, zeroed once.
+// One cache line per (ring step, piece), through the maximum depth.
 inline size_t ce_binary_flag_bytes(int world_size) {
-  return static_cast<size_t>(2 * (world_size - 1)) * 128u;
+  return static_cast<size_t>(2 * (world_size - 1) * kCeMaxPieces) * kCeFlagStride;
 }
 
 inline cudaError_t ce_binary_write(cudaStream_t stream, int32_t* flag, uint32_t value) {

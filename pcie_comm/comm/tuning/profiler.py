@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Tuple
 
@@ -165,6 +166,17 @@ def select_survivors(
             tier_counts[div] = tier_counts.get(div, 0) + 1
 
     limit = max_survivors + 1
+    # CE and codec now share the SM alignment tier. Give each transport's
+    # best eager result a graph timing before filling slots with grid variants.
+    variants = {t[0] for t in chosen}
+    for _, tactic in valid:
+        if len(chosen) >= limit:
+            break
+        if tactic[0] not in variants:
+            chosen.append(tactic)
+            seen.add(tactic)
+            variants.add(tactic[0])
+
     for _, tactic in valid:
         if len(chosen) >= limit:
             break
@@ -184,6 +196,7 @@ def _time_tactic_ns(
     repeat: int,
     reduction_group,
     profile_stream: Optional[torch.cuda.Stream],
+    use_cuda_graph: bool = True,
 ) -> int:
     if inp.device.type != "cuda":
         for _ in range(warmup):
@@ -203,28 +216,37 @@ def _time_tactic_ns(
         profile_stream.synchronize()
         _barrier(adapter.group)
 
-        graph_batch = min(repeat, 10)
-        full_replays, remainder = divmod(repeat, graph_batch)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=profile_stream):
-            for _ in range(graph_batch):
-                adapter.launch(inp, out, tactic)
-        graph.replay()
-        profile_stream.synchronize()
-        _barrier(adapter.group)
-
-        start_evt = torch.cuda.Event(enable_timing=True)
-        end_evt = torch.cuda.Event(enable_timing=True)
-        start_evt.record(profile_stream)
-        for _ in range(full_replays):
+        if use_cuda_graph:
+            graph_batch = math.gcd(repeat, min(repeat, 10))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=profile_stream):
+                for _ in range(graph_batch):
+                    adapter.launch(inp, out, tactic)
             graph.replay()
-        for _ in range(remainder):
-            adapter.launch(inp, out, tactic)
-        end_evt.record(profile_stream)
-        end_evt.synchronize()
-        local_ns = max(1, int(round(start_evt.elapsed_time(end_evt) * 1_000_000.0 / repeat)))
+            profile_stream.synchronize()
+            _barrier(adapter.group)
 
-    del graph
+            start_evt = torch.cuda.Event(enable_timing=True)
+            end_evt = torch.cuda.Event(enable_timing=True)
+            start_evt.record(profile_stream)
+            for _ in range(repeat // graph_batch):
+                graph.replay()
+            end_evt.record(profile_stream)
+            end_evt.synchronize()
+            local_ns = max(1, int(round(start_evt.elapsed_time(end_evt) * 1_000_000 / repeat)))
+        else:
+            # A CUDA collective barrier may enqueue work on the current stream.
+            # Keep it outside the samples and match the eager benchmark's upper median.
+            profile_stream.synchronize()
+            samples_ns = []
+            for _ in range(repeat):
+                start_ns = time.perf_counter_ns()
+                adapter.launch(inp, out, tactic)
+                profile_stream.synchronize()
+                samples_ns.append(time.perf_counter_ns() - start_ns)
+            samples_ns.sort()
+            local_ns = max(1, samples_ns[len(samples_ns) // 2])
+
     red_dev = _group_device(reduction_group, inp.device)
     buf = torch.tensor([local_ns], dtype=torch.int64, device=red_dev)
     reduce_timings(buf, reduction_group)
@@ -239,10 +261,14 @@ def profile_payload(
     warmup: int = TUNE_WARMUP,
     repeat: int = TUNE_REPEAT,
     tune_group=None,
+    use_cuda_graph: bool = True,
     contenders: Optional[Sequence[Tactic]] = None,
     extra_keep: Sequence[Tactic] = (),
 ) -> Dict[Tactic, int]:
     """Verify and profile candidates at one ``payload_bytes``, returning ``{tactic: ns}``."""
+    # Same input -> reference check -> reject group-wide failures -> screen -> time finalists.
+    # Compression depends on the data, so verification and timing share the input.
+    # Rank candidates by the slowest rank's time so every rank selects the same protocol.
     seed = adapter.seed_tactic(payload_bytes, dtype)
     if seed is None:
         return {}
@@ -277,6 +303,8 @@ def profile_payload(
     )
     cpu_times_ns = [[0] * len(tactics) for _ in range(rounds)]
 
+    if profile_stream is not None:
+        profile_stream.wait_stream(torch.cuda.current_stream(inp.device))
     _barrier(adapter.group)
     ctx = torch.cuda.stream(profile_stream) if profile_stream is not None else _null_ctx()
     with ctx:
@@ -367,6 +395,7 @@ def profile_payload(
             repeat,
             reduction_group,
             profile_stream,
+            use_cuda_graph,
         )
     return timings
 

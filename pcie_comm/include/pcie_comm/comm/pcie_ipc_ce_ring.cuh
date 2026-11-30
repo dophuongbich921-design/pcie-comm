@@ -31,6 +31,7 @@
 
 #include "pcie_ipc_all_reduce.cuh"
 #include "pcie_ipc_ce_memop.cuh"
+#include "pcie_ipc_partition.cuh"
 
 // This file follows the surrounding style: plain cudaError_t returns, no
 // framework headers. Scoped to the file and undefined at the bottom.
@@ -117,11 +118,10 @@ __global__ void ce_add_kernel(uint4* out, const uint4* a, const uint4* b, int64_
 //
 // Must be a pure function of the shape: a rank that picks a different depth
 // uses different flag slots and the group hangs with no timeout.
-inline int ce_pick_pieces(int64_t shard_elems, size_t shard_bytes, int pack_elems, int requested) {
+inline int ce_pick_pieces(size_t shard_bytes, int requested) {
   const int want = (requested >= 1 && requested <= kCeMaxPieces) ? requested : 2;
   for (int pieces = want; pieces > 1; --pieces) {
-    if (shard_elems % (static_cast<int64_t>(pieces) * pack_elems) == 0 &&
-        shard_bytes / static_cast<size_t>(pieces) >= (512u << 10)) {
+    if (shard_bytes / static_cast<size_t>(pieces) >= (512u << 10)) {
       return pieces;
     }
   }
@@ -146,17 +146,25 @@ inline size_t ce_slot_stride(const WorkspaceLayout& layout, int world_size) {
 // instead of costing a full-size copy on the critical path. Note the `a` operand
 // is always the *input*: the scratch already carries the upstream ranks'
 // accumulated partial for that chunk, and this rank adds only its own.
+// COPY_ENGINE_RING and COPY_ENGINE_RING_MEMOP follow the same data path. Track C0 at TP4.
+//   reduce   R0 --C0--> R1 --add R1's C0--> R2 --add R2's C0--> R3 (add R3's C0)
+//   gather   R3 --sum(C0)--> R0 --> R1 --> R2
+// Each (step, piece) has a notification slot. The arrows show the ordering for one hop.
+//   CE      copy done -> copied event -> flag_stream publishes generation -> receiver waits
+//   MEMOP   copy done -> copy stream writes 1 -> receiver observes 1 and clears to 0
+// Clearing the flag consumes the notification. The final neighbor handshake
+// protects staging reuse across calls.
 template <typename T, bool UseStreamMemops = false>
 cudaError_t ce_ring_all_reduce_flat(const T* input, T* output, int64_t numel,
                                     const PeerViews& views, int rank, int world_size,
                                     const WorkspaceLayout& layout, const CeResources& ce,
                                     int pieces_hint, int threads, cudaStream_t stream) {
-  constexpr int kPackElems = PackTraits<T>::kPackElems;
-  const int64_t shard_elems = numel / world_size;
-  const size_t shard_bytes = static_cast<size_t>(shard_elems) * sizeof(T);
-  const int pieces = ce_pick_pieces(shard_elems, shard_bytes, kPackElems, pieces_hint);
+  const ByteSpan payload{0, size_t(numel) * sizeof(T)};
+  const int pieces = ce_pick_pieces(payload.bytes / world_size, pieces_hint);
+  auto shard = [&](int c) { return payload.split(c, world_size, 16); };
+  auto piece = [&](int c, int p) { return shard(c).split(p, pieces, 16); };
   if constexpr (UseStreamMemops) {
-    if (!ce.memop_enabled || pieces != 1) {
+    if (!ce.memop_enabled) {
       return ce_ring_all_reduce_flat<T>(input, output, numel, views, rank, world_size, layout, ce,
                                         pieces_hint, threads, stream);
     }
@@ -165,14 +173,13 @@ cudaError_t ce_ring_all_reduce_flat(const T* input, T* output, int64_t numel,
         return cudaErrorInvalidValue;
     }
   }
-  const int64_t piece_elems = shard_elems / pieces;
-  const size_t piece_bytes = static_cast<size_t>(piece_elems) * sizeof(T);
+
   const size_t slot_stride = detail::ce_slot_stride(layout, world_size);
   const int steps = 2 * (world_size - 1);
   const int next = (rank + 1) % world_size;
   const int prev = (rank - 1 + world_size) % world_size;
 
-  const int64_t packs = piece_elems / kPackElems;
+  const int64_t packs = piece(world_size - 1, pieces - 1).bytes / 16;
   const unsigned grid =
       static_cast<unsigned>(packs < threads ? 1 : (packs + threads - 1) / threads);
   const unsigned add_grid = grid > 64u ? 64u : grid;
@@ -183,12 +190,12 @@ cudaError_t ce_ring_all_reduce_flat(const T* input, T* output, int64_t numel,
   };
   auto binary_flag_at = [&](int peer, int slot) {
     return reinterpret_cast<int32_t*>(reinterpret_cast<char*>(ce.binary_flags[peer]) +
-                                      static_cast<size_t>(slot) * 128u);
+                                      static_cast<size_t>(slot) * kCeFlagStride);
   };
-  auto scratch_at = [&](int peer, int k, int p) {
+  auto scratch_at = [&](int peer, int k, int c, int p) {
     return reinterpret_cast<char*>(views.ce_scratch[peer]) +
            static_cast<ptrdiff_t>(k) * static_cast<ptrdiff_t>(slot_stride) +
-           static_cast<ptrdiff_t>(p) * static_cast<ptrdiff_t>(piece_bytes);
+           (piece(c, p).offset - shard(c).offset);
   };
 
   // Fork: pull both side streams into whatever ordering (or capture) the
@@ -213,7 +220,7 @@ cudaError_t ce_ring_all_reduce_flat(const T* input, T* output, int64_t numel,
     }
     for (int p = 0; p < pieces; ++p) {
       const int slot = k * pieces + p;
-      const int64_t off = static_cast<int64_t>(send_c) * shard_elems + p * piece_elems;
+      const int64_t off = piece(send_c, p).offset / sizeof(T);
       const void* src =
           k == 0 ? static_cast<const void*>(input + off) : static_cast<const void*>(output + off);
 
@@ -222,7 +229,7 @@ cudaError_t ce_ring_all_reduce_flat(const T* input, T* output, int64_t numel,
       if (k > 0) {
         FI_CE_CHECK(cudaStreamWaitEvent(ce.copy_stream, ce.add_done[p]));
       }
-      FI_CE_CHECK(cudaMemcpyAsync(scratch_at(next, k, p), src, piece_bytes,
+      FI_CE_CHECK(cudaMemcpyAsync(scratch_at(next, k, send_c, p), src, piece(send_c, p).bytes,
                                   cudaMemcpyDeviceToDevice, ce.copy_stream));
       if constexpr (UseStreamMemops) {
         // The default stream write fences the preceding copy. Clearing readiness
@@ -238,15 +245,15 @@ cudaError_t ce_ring_all_reduce_flat(const T* input, T* output, int64_t numel,
                                                  views.ce_wait_counters + slot);
       }
 
-      const int64_t roff = static_cast<int64_t>(recv_c) * shard_elems + p * piece_elems;
-      auto* landed = scratch_at(rank, k, p);
+      const int64_t roff = piece(recv_c, p).offset / sizeof(T);
+      auto* landed = scratch_at(rank, k, recv_c, p);
       if (reduce_phase) {
         ce_add_kernel<T><<<add_grid, threads, 0, stream>>>(
             reinterpret_cast<uint4*>(output + roff), reinterpret_cast<const uint4*>(input + roff),
-            reinterpret_cast<const uint4*>(landed), packs);
+            reinterpret_cast<const uint4*>(landed), piece(recv_c, p).bytes / 16);
       } else {
-        FI_CE_CHECK(
-            cudaMemcpyAsync(output + roff, landed, piece_bytes, cudaMemcpyDeviceToDevice, stream));
+        FI_CE_CHECK(cudaMemcpyAsync(output + roff, landed, piece(recv_c, p).bytes,
+                                    cudaMemcpyDeviceToDevice, stream));
       }
       FI_CE_CHECK(cudaEventRecord(ce.add_done[p], stream));
     }
@@ -300,6 +307,14 @@ cudaError_t ce_ring_all_reduce_flat(const T* input, T* output, int64_t numel,
 // the flat ring and the SM path. Deriving the grouping from the topology probe
 // instead of hardcoding it is the real fix and is not done; until then the
 // caller must only select this on a fabric it describes.
+// COPY_ENGINE_ISLAND splits the TP8 input into four chunks. After three local
+// hops, R0 and R4 each hold their island's partial sum for C1.
+//   [R0 R1 R2 R3] -> R0's C1 <-- exchange --> R4's C1 <- [R4 R5 R6 R7]
+//                     |                       |
+//                     +-> R1 -> R2 -> R3      +-> R5 -> R6 -> R7  (forward sum(C1))
+// The cross-island send reads out[C1], where the add will store the full sum.
+// Wait for the local copied event before overwriting it. The peer's arrival
+// flag establishes completion of the incoming copy only.
 template <typename T>
 cudaError_t ce_ring_all_reduce_island(const T* input, T* output, int64_t numel,
                                       const PeerViews& views, int rank, int world_size,
@@ -307,13 +322,12 @@ cudaError_t ce_ring_all_reduce_island(const T* input, T* output, int64_t numel,
                                       int pieces_hint, int threads, cudaStream_t stream) {
   if (world_size != 8)
     return cudaErrorInvalidValue;
-  constexpr int kPackElems = PackTraits<T>::kPackElems;
   constexpr int kIsland = 4;
-  const int64_t chunk_elems = numel / kIsland;
-  const size_t chunk_bytes = static_cast<size_t>(chunk_elems) * sizeof(T);
-  const int pieces = ce_pick_pieces(chunk_elems, chunk_bytes, kPackElems, pieces_hint);
-  const int64_t piece_elems = chunk_elems / pieces;
-  const size_t piece_bytes = static_cast<size_t>(piece_elems) * sizeof(T);
+  const ByteSpan payload{0, size_t(numel) * sizeof(T)};
+  const int pieces = ce_pick_pieces(payload.bytes / kIsland, pieces_hint);
+  auto shard = [&](int c) { return payload.split(c, kIsland, 16); };
+  auto piece = [&](int c, int p) { return shard(c).split(p, pieces, 16); };
+
   // Slots here stage a quarter of the payload, not an Nth.
   const size_t slot_stride = (layout.max_payload_bytes / 4 + 127u) & ~static_cast<size_t>(127u);
 
@@ -322,7 +336,7 @@ cudaError_t ce_ring_all_reduce_island(const T* input, T* output, int64_t numel,
   const int next = island * kIsland + (local + 1) % kIsland;
   const int partner = rank ^ kIsland;
 
-  const int64_t packs = piece_elems / kPackElems;
+  const int64_t packs = piece(kIsland - 1, pieces - 1).bytes / 16;
   const unsigned grid =
       static_cast<unsigned>(packs < threads ? 1 : (packs + threads - 1) / threads);
   const unsigned add_grid = grid > 64u ? 64u : grid;
@@ -331,23 +345,19 @@ cudaError_t ce_ring_all_reduce_island(const T* input, T* output, int64_t numel,
     return reinterpret_cast<int32_t*>(views.ce_flags[peer] +
                                       static_cast<uint64_t>(slot) * kCeFlagStride);
   };
-  auto scratch_at = [&](int peer, int step, int p) {
+  auto scratch_at = [&](int peer, int step, int c, int p) {
     return reinterpret_cast<char*>(views.ce_scratch[peer]) +
            static_cast<ptrdiff_t>(step) * static_cast<ptrdiff_t>(slot_stride) +
-           static_cast<ptrdiff_t>(p) * static_cast<ptrdiff_t>(piece_bytes);
+           (piece(c, p).offset - shard(c).offset);
   };
-  auto in_at = [&](int c, int p) {
-    return input + static_cast<int64_t>(c) * chunk_elems + p * piece_elems;
-  };
-  auto out_at = [&](int c, int p) {
-    return output + static_cast<int64_t>(c) * chunk_elems + p * piece_elems;
-  };
+  auto in_at = [&](int c, int p) { return input + piece(c, p).offset / sizeof(T); };
+  auto out_at = [&](int c, int p) { return output + piece(c, p).offset / sizeof(T); };
 
   FI_CE_CHECK(cudaEventRecord(ce.input_ready, stream));
   FI_CE_CHECK(cudaStreamWaitEvent(ce.copy_stream, ce.input_ready));
   FI_CE_CHECK(cudaStreamWaitEvent(ce.flag_stream, ce.input_ready));
 
-  auto hop = [&](int slot, int peer, char* dst, const void* src,
+  auto hop = [&](int slot, int peer, char* dst, const void* src, size_t piece_bytes,
                  const cudaEvent_t* gate) -> cudaError_t {
     if (gate != nullptr)
       FI_CE_CHECK(cudaStreamWaitEvent(ce.copy_stream, *gate));
@@ -369,11 +379,13 @@ cudaError_t ce_ring_all_reduce_island(const T* input, T* output, int64_t numel,
       const int slot = k * pieces + p;
       const void* src = k == 0 ? static_cast<const void*>(in_at(send_c, p))
                                : static_cast<const void*>(out_at(send_c, p));
-      FI_CE_CHECK(hop(slot, next, scratch_at(next, k, p), src, k == 0 ? nullptr : &ce.add_done[p]));
+      FI_CE_CHECK(hop(slot, next, scratch_at(next, k, send_c, p), src, piece(send_c, p).bytes,
+                      k == 0 ? nullptr : &ce.add_done[p]));
       ce_add_kernel<T><<<add_grid, threads, 0, stream>>>(
           reinterpret_cast<uint4*>(out_at(recv_c, p)),
           reinterpret_cast<const uint4*>(in_at(recv_c, p)),
-          reinterpret_cast<const uint4*>(scratch_at(rank, k, p)), packs);
+          reinterpret_cast<const uint4*>(scratch_at(rank, k, recv_c, p)),
+          piece(recv_c, p).bytes / 16);
       FI_CE_CHECK(cudaEventRecord(ce.add_done[p], stream));
     }
   }
@@ -390,11 +402,12 @@ cudaError_t ce_ring_all_reduce_island(const T* input, T* output, int64_t numel,
   const int own = (local + 1) % kIsland;
   for (int p = 0; p < pieces; ++p) {
     const int slot = 3 * pieces + p;
-    FI_CE_CHECK(hop(slot, partner, scratch_at(partner, 3, p), out_at(own, p), &ce.add_done[p]));
+    FI_CE_CHECK(hop(slot, partner, scratch_at(partner, 3, own, p), out_at(own, p),
+                    piece(own, p).bytes, &ce.add_done[p]));
     FI_CE_CHECK(cudaStreamWaitEvent(stream, ce.copied[slot]));
     ce_add_kernel<T><<<add_grid, threads, 0, stream>>>(
         reinterpret_cast<uint4*>(out_at(own, p)), reinterpret_cast<const uint4*>(out_at(own, p)),
-        reinterpret_cast<const uint4*>(scratch_at(rank, 3, p)), packs);
+        reinterpret_cast<const uint4*>(scratch_at(rank, 3, own, p)), piece(own, p).bytes / 16);
     FI_CE_CHECK(cudaEventRecord(ce.add_done[p], stream));
   }
 
@@ -403,9 +416,10 @@ cudaError_t ce_ring_all_reduce_island(const T* input, T* output, int64_t numel,
     const int recv_c = (local - k + 8) % kIsland;
     for (int p = 0; p < pieces; ++p) {
       const int slot = (4 + k) * pieces + p;
-      FI_CE_CHECK(hop(slot, next, scratch_at(next, 4 + k, p), out_at(send_c, p), &ce.add_done[p]));
-      FI_CE_CHECK(cudaMemcpyAsync(out_at(recv_c, p), scratch_at(rank, 4 + k, p), piece_bytes,
-                                  cudaMemcpyDeviceToDevice, stream));
+      FI_CE_CHECK(hop(slot, next, scratch_at(next, 4 + k, send_c, p), out_at(send_c, p),
+                      piece(send_c, p).bytes, &ce.add_done[p]));
+      FI_CE_CHECK(cudaMemcpyAsync(out_at(recv_c, p), scratch_at(rank, 4 + k, recv_c, p),
+                                  piece(recv_c, p).bytes, cudaMemcpyDeviceToDevice, stream));
       FI_CE_CHECK(cudaEventRecord(ce.add_done[p], stream));
     }
   }

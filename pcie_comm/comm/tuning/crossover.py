@@ -131,6 +131,10 @@ def search_envelope(
     max_refinements: int = MAX_REFINEMENT_POINTS,
 ) -> CompiledEnvelope:
     """Run coarse anchor sweep, adaptive crossover bisection, and envelope compilation."""
+    # Small payload: A wins ---- crossover probe ---- large payload: B wins
+    # Compare the alignment-qualified candidates at both ends. Measure the probe at
+    # a size divisible by both contenders' divisors. A plain midpoint can exclude
+    # one contender and give a misleading crossover.
     anchors = generate_coarse_anchors(
         min_bytes,
         max_bytes,

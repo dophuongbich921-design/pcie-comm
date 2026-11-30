@@ -15,11 +15,13 @@ from .pcie_ipc_policy import (
     MAX_BLOCKS,
     IpcLaunchConfig,
     IpcVariant,
+    _CODEC_VARIANTS,
+    _ISLAND_CODEC_VARIANTS,
     _is_launchable,
     get_pcie_ipc_launch_config,
 )
 from .pcie_ipc_topology import PROFILE_ROOTCPLX
-from .runtime.constants import PACK_BYTES
+from .runtime.constants import NARROW_CODEC_TUNE_MIN_BYTES, PACK_BYTES, TUNE_CODEC_GRIDS, TUNE_CODEC_PIECES
 from .tuning import (
     TUNE_RANK_ROUNDS,
     TUNE_REPEAT,
@@ -33,20 +35,18 @@ from .tuning import (
 from .tuning_data import TUNING_DATA_VERSION, floating_initializer, reduction_matches
 
 PCIE_IPC_TUNE_VERSION = 3
-_PCIE_IPC_MEMOP_TUNE_VERSION = 4
+_PCIE_IPC_MEMOP_TUNE_VERSION = 5
 _PCIE_IPC_PIPELINE_TUNE_VERSION = 5
-_PCIE_IPC_PIPELINE_MEMOP_TUNE_VERSION = 6
-_PCIE_IPC_TP4_PIPELINE_TUNE_VERSION = 9
-_PCIE_IPC_TP4_PIPELINE_MEMOP_TUNE_VERSION = 10
+_PCIE_IPC_PIPELINE_MEMOP_TUNE_VERSION = 7
+_PCIE_IPC_TP4_PIPELINE_TUNE_VERSION = 12
+_PCIE_IPC_TP4_PIPELINE_MEMOP_TUNE_VERSION = 13
 
 TUNE_BLOCKS: Tuple[int, ...] = (1, 2, 4, 8, 12, 16, 32, 64, 96, 128)
 TUNE_THREADS: Tuple[int, ...] = (64, 128, 256, 512, 1024)
 
 TABLE_TACTIC = -1
 
-CODEC_TUNING_VERSION = "lossless-v2-stage-payload"
-TUNE_CODEC_PIECES = (1, 2, 4, 8, 16, 32, 64)
-TUNE_CODEC_GRIDS = (32, 64, 128, 256)
+CODEC_TUNING_VERSION = "bf16-ce-v5"
 
 PREFILL_SCREEN_BYTES = 4 * 1024 * 1024
 PREFILL_MIN_THREADS = 256
@@ -63,6 +63,7 @@ def candidate_tactics(
     memop_supported: bool = False,
     pipeline_supported: bool = False,
     codec_supported: bool = False,
+    ordered_4plus4: bool = False,
 ) -> Tuple[Tactic, ...]:
     """Return every launchable configuration worth profiling for this shape."""
     return _candidate_tactics_cached(
@@ -76,6 +77,7 @@ def candidate_tactics(
         memop_supported,
         pipeline_supported,
         codec_supported,
+        ordered_4plus4,
     )
 
 
@@ -91,11 +93,18 @@ def _candidate_tactics_cached(
     memop_supported,
     pipeline_supported,
     codec_supported,
+    ordered_4plus4,
 ) -> Tuple[Tactic, ...]:
     screen = numel is not None and numel * elem_size >= PREFILL_SCREEN_BYTES
     out = []
     for variant in IpcVariant:
-        if variant == IpcVariant.LOSSLESS_CODEC:
+        if variant in _ISLAND_CODEC_VARIANTS and not ordered_4plus4:
+            continue
+        if variant == IpcVariant.LOSSLESS_ISLAND_3BIT and (
+            numel is None or numel * elem_size < NARROW_CODEC_TUNE_MIN_BYTES
+        ):
+            continue
+        if variant in _CODEC_VARIANTS:
             if codec_supported and world_size in CODEC_MAX_PIECES:
                 for pieces in TUNE_CODEC_PIECES:
                     for grid in TUNE_CODEC_GRIDS:
@@ -108,9 +117,8 @@ def _candidate_tactics_cached(
                         ):
                             out.append((int(variant), pieces, grid))
             continue
-        if variant in (IpcVariant.COPY_ENGINE_BUTTERFLY, IpcVariant.COPY_ENGINE_RDMA_RING):
-            if not pipeline_supported:
-                continue
+        if variant == IpcVariant.COPY_ENGINE_BUTTERFLY and not pipeline_supported:
+            continue
         if variant == IpcVariant.COPY_ENGINE_RING_MEMOP and not memop_supported:
             continue
         if (
@@ -120,8 +128,6 @@ def _candidate_tactics_cached(
         ):
             continue
         for b in blocks:
-            if variant == IpcVariant.COPY_ENGINE_RING_MEMOP and b != 1:
-                continue
             for t in threads:
                 if screen and t < PREFILL_MIN_THREADS:
                     continue
@@ -152,18 +158,6 @@ def tactic_to_config(tactic: Sequence[int]) -> IpcLaunchConfig:
 
 def ar_divisor_bytes(world_size: int, config: IpcLaunchConfig, elem_size: int = 2) -> int:
     """Minimum payload byte alignment required for ``config``."""
-    if config.variant == IpcVariant.LOSSLESS_CODEC:
-        factor = 1 if world_size == 2 else world_size
-        return factor * config.blocks * 256 * elem_size
-    if config.variant in (
-        IpcVariant.COPY_ENGINE_BUTTERFLY,
-        IpcVariant.COPY_ENGINE_RDMA_RING,
-        IpcVariant.COPY_ENGINE_RING,
-        IpcVariant.COPY_ENGINE_RING_MEMOP,
-    ):
-        return world_size * config.blocks * PACK_BYTES
-    if config.variant == IpcVariant.COPY_ENGINE_ISLAND:
-        return 4 * config.blocks * PACK_BYTES
     return PACK_BYTES
 
 
@@ -196,7 +190,7 @@ def _cache_key_head(
     max_numel: int,
     memop_supported: bool = False,
     pipeline_supported: bool = False,
-    rdma_signature: Tuple = (),
+    pipeline_signature: Tuple = (),
     codec_supported: bool = False,
     codec_signature: Tuple = (),
 ) -> Tuple:
@@ -220,17 +214,15 @@ def _cache_key_head(
         int(max_blocks),
         int(max_numel),
     )
-    if memop_supported:
-        head += (True,)
-    if pipeline_supported:
-        head += (True, list(rdma_signature) if isinstance(rdma_signature, tuple) else rdma_signature)
     return (
-        *head[:5],
+        *head,
         *((True,) if memop_supported else ()),
-        *((True, tuple(rdma_signature)) if pipeline_supported else ()),
+        *((True, tuple(pipeline_signature)) if pipeline_supported else ()),
         TUNING_DATA_VERSION,
         CODEC_TUNING_VERSION if codec_supported else "no-codec",
         tuple(codec_signature) if codec_supported else (),
+        "aligned-partitions-v1" if world_size == 2 else "staged-scratch-v2",
+        False,  # historical FP16 codec opt-in field
     )
 
 
@@ -242,7 +234,7 @@ def cache_key_extras(
     dtype: torch.dtype,
     memop_supported: bool = False,
     pipeline_supported: bool = False,
-    rdma_signature: Tuple = (),
+    pipeline_signature: Tuple = (),
     codec_supported: bool = False,
     codec_signature: Tuple = (),
 ) -> Tuple:
@@ -254,7 +246,7 @@ def cache_key_extras(
         max_numel,
         memop_supported,
         pipeline_supported,
-        rdma_signature,
+        pipeline_signature,
         codec_supported,
         codec_signature,
     ) + (str(dtype),)
@@ -309,12 +301,10 @@ class AllReduceTuningAdapter:
         return torch.empty((), dtype=dtype).element_size()
 
     def max_divisor_bytes(self, dtype: torch.dtype) -> int:
-        elem_size = self.elem_size_for(dtype)
-        ws = self._ws
-        if getattr(ws, "codec_supported", False) and ws.world_size in CODEC_MAX_PIECES:
-            factor = 1 if ws.world_size == 2 else ws.world_size
-            return factor * CODEC_MAX_PIECES[ws.world_size] * 256 * elem_size
-        return ws.world_size * 4 * PACK_BYTES
+        return PACK_BYTES
+
+    def _codec_candidate(self, dtype: torch.dtype) -> bool:
+        return getattr(self._ws, "codec_supported", False) and dtype == torch.bfloat16
 
     def workspace_cover_prefix(self) -> Tuple:
         ws = self._ws
@@ -328,7 +318,7 @@ class AllReduceTuningAdapter:
             ws.max_numel,
             ws.memop_supported,
             getattr(ws, "pipeline_supported", False),
-            getattr(ws, "rdma_signature", ()),
+            getattr(ws, "pipeline_signature", ()),
             getattr(ws, "codec_supported", False),
             getattr(ws, "codec_signature", ()),
         )
@@ -344,7 +334,7 @@ class AllReduceTuningAdapter:
             dtype,
             ws.memop_supported,
             getattr(ws, "pipeline_supported", False),
-            getattr(ws, "rdma_signature", ()),
+            getattr(ws, "pipeline_signature", ()),
             getattr(ws, "codec_supported", False),
             getattr(ws, "codec_signature", ()),
         )
@@ -386,7 +376,8 @@ class AllReduceTuningAdapter:
             profile=ws.profile,
             memop_supported=ws.memop_supported,
             pipeline_supported=getattr(ws, "pipeline_supported", False),
-            codec_supported=getattr(ws, "codec_supported", False),
+            codec_supported=self._codec_candidate(dtype),
+            ordered_4plus4=getattr(ws, "ordered_4plus4", False),
         )
 
     def is_launchable(self, tactic: Tactic, payload_bytes: int, dtype: torch.dtype) -> bool:
@@ -398,14 +389,15 @@ class AllReduceTuningAdapter:
         except (TypeError, ValueError):
             return False
         ws = self._ws
-        if config.variant in (
-            IpcVariant.COPY_ENGINE_BUTTERFLY,
-            IpcVariant.COPY_ENGINE_RDMA_RING,
-        ) and not getattr(ws, "pipeline_supported", False):
-            return False
-        if config.variant == IpcVariant.LOSSLESS_CODEC and not getattr(
-            ws, "codec_supported", False
+        if config.variant == IpcVariant.COPY_ENGINE_BUTTERFLY and not getattr(
+            ws, "pipeline_supported", False
         ):
+            return False
+        if config.variant == IpcVariant.LOSSLESS_ISLAND_3BIT and payload_bytes < NARROW_CODEC_TUNE_MIN_BYTES:
+            return False
+        if config.variant in _ISLAND_CODEC_VARIANTS and not getattr(ws, "ordered_4plus4", False):
+            return False
+        if config.variant in _CODEC_VARIANTS and not self._codec_candidate(dtype):
             return False
         if config.variant == IpcVariant.COPY_ENGINE_RING_MEMOP and not getattr(
             ws, "memop_supported", False

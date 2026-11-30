@@ -40,6 +40,9 @@ class PcieIpcReduceScatterWorkspace(_PcieIpcWorkspace):
     ``max_numel`` is the largest rank-local **output** shard. Input has shape
     ``[world_size * local_rows, hidden]`` and each rank receives the reduced
     shard at its rank-major offset with shape ``[local_rows, hidden]``.
+    ``tune_mode="eager"`` times direct launches, including host submission, and
+    loads eager-measured tactics. ``"graph"`` measures CUDA Graph replay.
+    ``"auto"`` measures shards below 64 MiB with graphs and larger shards eagerly.
     """
 
     def __init__(
@@ -50,6 +53,8 @@ class PcieIpcReduceScatterWorkspace(_PcieIpcWorkspace):
         max_blocks: int = PCIE_IPC_MAX_BLOCKS,
         tune_batches: Optional[Sequence[int]] = None,
         tune_cache: Optional[str] = None,
+        *,
+        tune_mode: str = "graph",
     ) -> None:
         super().__init__(
             group=group,
@@ -68,6 +73,7 @@ class PcieIpcReduceScatterWorkspace(_PcieIpcWorkspace):
                 _TUNING_SPEC,
                 tune_batches=tune_batches,
                 tune_cache=tune_cache,
+                tune_mode=tune_mode,
             )
         except Exception:
             self.destroy()
@@ -92,8 +98,12 @@ class PcieIpcReduceScatterWorkspace(_PcieIpcWorkspace):
     def supports(self, inp: torch.Tensor) -> bool:
         return self.launch_config(inp) is not None
 
-    def tuning_envelope(self) -> Optional[CompiledEnvelope]:
-        return self._tuning_state.tuning_envelope()
+    def tuning_envelope(self, *, payload_bytes: Optional[int] = None) -> Optional[CompiledEnvelope]:
+        """Return the timing envelope for a rank-local shard size.
+
+        With no size, prefer the graph envelope if both modes are populated.
+        """
+        return self._tuning_state.tuning_envelope(payload_bytes=payload_bytes)
 
     def tuned_launch_config(self, inp: torch.Tensor) -> Optional[PcieIpcReduceScatterLaunchConfig]:
         return self._tuning_state.tuned_launch_config(inp)

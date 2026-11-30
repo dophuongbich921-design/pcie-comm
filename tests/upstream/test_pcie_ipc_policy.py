@@ -150,27 +150,10 @@ def test_world_size_eight_staged_always_gets_a_multiple_of_four_blocks() -> None
 
 
 @pytest.mark.parametrize("world_size", _WORLD_SIZES)
-def test_admission_floor_is_one_pack_per_rank(world_size: int) -> None:
-    """Below one 16-byte pack per rank the reduce-scatter split degenerates.
-
-    Refused rather than served, because the two ownership formulas in the
-    kernels stop agreeing there and a payload that small belongs on another
-    backend anyway.
-    """
-    floor = _PACK_ELEMS * world_size
-    assert _config(world_size, floor) is not None
-    # A whole pack below the floor, so this isolates the per-rank rule from the
-    # whole-pack rule tested separately.
-    assert _config(world_size, floor - _PACK_ELEMS) is None
-    assert _config(world_size, _PACK_ELEMS) is None
-
-
-def test_the_admission_floor_scales_with_the_world_size() -> None:
-    """One shape, admitted or not depending only on how many ranks share it."""
-    numel = _PACK_ELEMS * 4
-    assert _config(2, numel) is not None
-    assert _config(4, numel) is not None
-    assert _config(8, numel) is None
+def test_admission_accepts_every_positive_whole_pack(world_size: int) -> None:
+    assert _config(world_size, 0) is None
+    for packs in range(1, world_size + 2):
+        assert _config(world_size, packs * _PACK_ELEMS) is not None
 
 
 @pytest.mark.parametrize("world_size", _WORLD_SIZES)
@@ -315,17 +298,13 @@ def test_a_copy_engine_depth_within_max_blocks_is_still_offered(
     ring = {b for b in tuning.TUNE_BLOCKS if b <= bound}
     for world_size in (4, 8):
         for variant in _ce_variants(world_size):
-            # Memop runs at depth 1 only; deeper falls back to the plain ring.
-            if variant is IpcVariant.COPY_ENGINE_RING_MEMOP:
-                continue
             for depth in range(1, bound + 1):
                 config = IpcLaunchConfig(depth, CE_THREADS, variant)
                 assert _is_launchable(world_size, config, max_blocks), config
 
         expected = {
             IpcVariant.COPY_ENGINE_RING: ring,
-            # A candidate-list rule, whatever the budget.
-            IpcVariant.COPY_ENGINE_RING_MEMOP: {1},
+            IpcVariant.COPY_ENGINE_RING_MEMOP: ring,
         }
         if world_size == 8:
             expected[IpcVariant.COPY_ENGINE_ISLAND] = ring

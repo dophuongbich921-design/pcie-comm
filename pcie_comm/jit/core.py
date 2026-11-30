@@ -100,7 +100,6 @@ class JitSpec:
     name: str
     sources: tuple[str, ...]
     cuda: bool = True
-    rdma: bool = False
 
     def build_and_load(self):
         return _build_and_load(self, cache_roots())
@@ -133,26 +132,6 @@ def _build_and_load(spec, roots):
     ]
     cuda_flags += shlex.split(os.environ.get("PCIE_COMM_EXTRA_CUDAFLAGS", ""))
     ldflags = shlex.split(os.environ.get("PCIE_COMM_EXTRA_LDFLAGS", ""))
-    provider_headers = []
-    provider_root = None
-    if spec.rdma:
-        # Optional transport: ordinary IPC builds never require verbs headers
-        # or libraries. Only expose provider headers, not system libc headers,
-        # when nvcc uses a conda compiler's sysroot.
-        provider_root = Path(os.environ.get("PCIE_COMM_VERBS_INCLUDE", "/usr/include"))
-        for folder in ("infiniband", "rdma"):
-            provider_headers += list((provider_root / folder).rglob("*.h"))
-        if not (provider_root / "infiniband/verbs.h").is_file():
-            raise RuntimeError("RDMA pipeline needs libibverbs development headers")
-        cuda_flags += ["-DPCIE_COMM_PIPELINE_RDMA=1", "-Xcompiler=-pthread"]
-        cflags += ["-pthread"]
-        candidates = sorted(Path("/usr/lib").glob("*-linux-gnu/libibverbs.so"))
-        library = os.environ.get("PCIE_COMM_VERBS_LIBRARY")
-        if library is None:
-            library = str(candidates[0]) if candidates else "-libverbs"
-        ldflags += [library, "-pthread"]
-        if Path(library).is_absolute():
-            ldflags += [f"-Wl,-rpath-link,{Path(library).parent}"]
     toolchain = {"cxx": compiler_identity(os.environ.get("CXX", "c++"))}
     target = "cpu"
     if spec.cuda:
@@ -176,8 +155,6 @@ def _build_and_load(spec, roots):
         "module": spec.name,
         "target": target,
         "source": file_fingerprints(sources + headers, PACKAGE),
-        "rdma": spec.rdma,
-        "verbs_headers": file_fingerprints(provider_headers, provider_root) if spec.rdma else {},
         "adapter_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "toolchain": toolchain,
         "cflags": cflags,
@@ -212,14 +189,6 @@ def _build_and_load(spec, roots):
         # Supplying a private build_directory bypasses TVM FFI's global cache
         # and interprocess lock. Publication belongs solely to DeepJIT.
         includes = [str(PACKAGE / "include"), str(PACKAGE / "csrc")]
-        if spec.rdma:
-            provider_include = directory / "provider-include"
-            provider_include.mkdir()
-            for folder in ("infiniband", "rdma"):
-                (provider_include / folder).symlink_to(
-                    provider_root / folder, target_is_directory=True
-                )
-            includes.append(str(provider_include))
         tvm_ffi.cpp.build(
             name="module",
             cpp_files=[] if spec.cuda else list(map(str, sources)),

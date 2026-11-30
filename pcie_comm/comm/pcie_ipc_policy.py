@@ -37,14 +37,14 @@ from enum import IntEnum
 from functools import lru_cache
 from typing import Optional
 
-from .runtime.constants import AR_MAX_BLOCKS, PACK_BYTES
+from .runtime.constants import AR_MAX_BLOCKS, CODEC_MAX_PIECES, PACK_BYTES
 
 # Preserve the existing AllReduce policy name and configurable workspace default.
 MAX_BLOCKS = AR_MAX_BLOCKS
 
 
 class IpcVariant(IntEnum):
-    """Which backend to launch; values 0-8 mirror ``Variant`` in the header.
+    """Which backend to launch; values 0-7 mirror ``Variant`` in the header.
 
     Values are persisted as integers, so they are append-only. LOSSLESS_CODEC
     is routed in Python to its own module and never passed to the legacy FFI.
@@ -70,13 +70,22 @@ class IpcVariant(IntEnum):
     # candidate list on fabrics it does not describe, where it lost to both
     # the flat ring and the SM path.
     COPY_ENGINE_ISLAND = 5
-    # Single-piece flat ring with CE stream publication, enabled jointly on SM120.
+    # Flat ring with per-piece CE stream publication, enabled jointly on SM80+.
     COPY_ENGINE_RING_MEMOP = 6
     COPY_ENGINE_BUTTERFLY = 7
-    COPY_ENGINE_RDMA_RING = 8
+    # Retired wire value 8 is reserved for old tuning caches.
     # Python dispatches this to a separately prepared lossless workspace.
     # blocks = pieces, threads = codec reduction grid (not CUDA block size).
     LOSSLESS_CODEC = 9
+    LOSSLESS_ISLAND = 10
+    LOSSLESS_ISLAND_STAGGERED = 11
+    LOSSLESS_ISLAND_3BIT = 12
+
+
+_ISLAND_CODEC_VARIANTS = (
+    IpcVariant.LOSSLESS_ISLAND, IpcVariant.LOSSLESS_ISLAND_STAGGERED, IpcVariant.LOSSLESS_ISLAND_3BIT
+)
+_CODEC_VARIANTS = (IpcVariant.LOSSLESS_CODEC, *_ISLAND_CODEC_VARIANTS)
 
 
 @dataclass(frozen=True)
@@ -110,14 +119,7 @@ def _admits(world_size: int, numel: int, elem_size: int) -> bool:
     if world_size not in (2, 4, 8):
         return False
     pack_elems = PACK_BYTES // elem_size
-    # Matches the launcher's own check; the kernels address whole 16-byte packs.
-    if numel % pack_elems != 0:
-        return False
-    # Reduce-scatter gives each rank num_packs // world_size packs. Below one
-    # pack per rank that split degenerates onto a single owner: correct, but it
-    # leaves the other ranks idle, and a payload that small is better served by
-    # another backend than by an IPC collective.
-    return numel >= pack_elems * world_size
+    return numel > 0 and numel % pack_elems == 0
 
 
 def _seed(world_size: int, numel: int, elem_size: int, max_blocks: int) -> IpcLaunchConfig:
@@ -158,7 +160,6 @@ def _seed(world_size: int, numel: int, elem_size: int, max_blocks: int) -> IpcLa
 CE_MAX_PIECES = 4
 # The copy-engine add kernel's block size. Fixed, not tuned -- see _is_launchable.
 CE_THREADS = 256
-CODEC_MAX_PIECES = {2: 64, 4: 16, 8: 4}
 
 
 def _is_launchable(
@@ -173,18 +174,15 @@ def _is_launchable(
     A violation here degrades to "unsupported shape" and a caller fallback,
     which is far better than reaching the kernel and failing a hard check.
 
-    `numel` is optional because most callers ask whether a configuration can
-    exist at all, not whether it fits one shape; passing it is what admits the
-    shape-dependent rules below. The tuner must pass it: the copy-engine ring
-    has a divisibility precondition that `_admits` does not imply, and a
-    candidate that reaches the launcher and fails its hard check raises on one
-    rank while its peers spin with no timeout.
+    Shape-aware checks accept positive payloads of whole 16-byte packs.
     """
-    if config.variant == IpcVariant.LOSSLESS_CODEC:
+    if config.variant in _ISLAND_CODEC_VARIANTS and world_size != 8:
+        return False
+    if config.variant in _CODEC_VARIANTS:
         if world_size not in CODEC_MAX_PIECES or elem_size != 2:
             return False
         pieces, grid = config.blocks, config.threads
-        low, high = (32, 1024) if world_size == 8 else (4, 2048)
+        low, high = (4, 2048)
         if (
             not isinstance(pieces, int)
             or not 0 < pieces <= CODEC_MAX_PIECES[world_size]
@@ -195,16 +193,14 @@ def _is_launchable(
             return False
         # Codec owns separate staging and flags; legacy max_blocks does not
         # constrain its piece count or reduction grid.
-        divisor = (1 if world_size == 2 else world_size) * pieces * 256
-        return numel is None or (numel > 0 and numel % divisor == 0)
-    if config.variant in (IpcVariant.COPY_ENGINE_BUTTERFLY, IpcVariant.COPY_ENGINE_RDMA_RING):
-        expected_world = 4 if config.variant == IpcVariant.COPY_ENGINE_BUTTERFLY else 8
-        if world_size != expected_world or config.threads != CE_THREADS:
+        return numel is None or (numel > 0 and numel % 8 == 0)
+    if config.variant == IpcVariant.COPY_ENGINE_BUTTERFLY:
+        if world_size != 4 or config.threads != CE_THREADS:
             return False
         if config.blocks not in (1, 2) or config.blocks > max_blocks:
             return False
         return numel is None or (
-            numel > 0 and numel % (world_size * config.blocks * (PACK_BYTES // elem_size)) == 0
+            numel > 0 and numel % (PACK_BYTES // elem_size) == 0
         )
     if config.variant in (
         IpcVariant.COPY_ENGINE_RING,
@@ -229,14 +225,8 @@ def _is_launchable(
         # are the opposite case, which is why their geometry stays tunable.
         if config.threads != CE_THREADS:
             return False
-        if numel is not None:
-            pack_elems = PACK_BYTES // elem_size
-            # The island schedule splits into four chunks whatever the world size.
-            shards = 4 if config.variant == IpcVariant.COPY_ENGINE_ISLAND else world_size
-            if numel % (shards * pack_elems) != 0:
-                return False
-            if (numel // shards) % (config.blocks * pack_elems) != 0:
-                return False
+        if numel is not None and (numel <= 0 or numel % (PACK_BYTES // elem_size)):
+            return False
         return world_size <= config.threads <= 1024
     if not 0 < config.blocks <= max_blocks:
         return False

@@ -6,7 +6,7 @@ from .comm import (
     PcieIpcAllReduceWorkspace,
     PcieIpcAllGatherWorkspace,
     PcieIpcReduceScatterWorkspace,
-    RdmaRingConfig,
+    LosslessAllGatherWorkspace,
     LosslessAllReduceWorkspace,
 )
 
@@ -16,6 +16,6 @@ __all__ = [
     "PcieIpcAllReduceWorkspace",
     "PcieIpcAllGatherWorkspace",
     "PcieIpcReduceScatterWorkspace",
-    "RdmaRingConfig",
+    "LosslessAllGatherWorkspace",
     "LosslessAllReduceWorkspace",
 ]

@@ -5,12 +5,8 @@ def gen_pcie_ipc_comm_module():
     return JitSpec("pcie_ipc_all_reduce", ("pcie_ipc_all_reduce.cu",))
 
 
-def gen_pcie_ipc_pipeline_module(rdma=False):
-    return JitSpec(
-        "pcie_ipc_pipeline_rdma" if rdma else "pcie_ipc_pipeline",
-        ("pcie_ipc_pipeline.cu",),
-        rdma=rdma,
-    )
+def gen_pcie_ipc_pipeline_module():
+    return JitSpec("pcie_ipc_pipeline", ("pcie_ipc_pipeline.cu",))
 
 
 def gen_pcie_ipc_ag_rs_module():

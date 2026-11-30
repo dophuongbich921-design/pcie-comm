@@ -40,7 +40,7 @@ struct PcieIpcAllGatherHandle {
 };
 
 void check_workspace_config(int64_t world_size, int64_t max_numel, int64_t element_size,
-                            int64_t max_blocks, bool enable_copy_engine) {
+                            int64_t max_blocks) {
   TVM_FFI_ICHECK(world_size == 2 || world_size == 4 || world_size == 8)
       << "pcie ipc all-gather supports world_size 2, 4 or 8, got " << world_size;
   TVM_FFI_ICHECK_GT(max_numel, 0) << "max_numel must be positive";
@@ -50,8 +50,6 @@ void check_workspace_config(int64_t world_size, int64_t max_numel, int64_t eleme
       << "max_numel must contain complete " << common::kPackBytes << "-byte packs";
   TVM_FFI_ICHECK(max_blocks > 0 && max_blocks <= common::kMaxBlocks)
       << "max_blocks must be in (0, " << common::kMaxBlocks << "], got " << max_blocks;
-  TVM_FFI_ICHECK(!enable_copy_engine || world_size == ipc::kCopyEngineWorldSize)
-      << "CopyEngine storage requires world_size " << ipc::kCopyEngineWorldSize;
 }
 
 int tensor_element_size(DLDataType dtype) {
@@ -71,7 +69,7 @@ int tensor_element_size(DLDataType dtype) {
 int64_t pcie_ipc_all_gather_workspace_size(int64_t world_size, int64_t max_numel,
                                            int64_t element_size, int64_t max_blocks,
                                            bool enable_copy_engine) {
-  check_workspace_config(world_size, max_numel, element_size, max_blocks, enable_copy_engine);
+  check_workspace_config(world_size, max_numel, element_size, max_blocks);
   ipc::WorkspaceLayout layout{};
   TVM_FFI_ICHECK(ipc::try_compute_workspace_layout(
       static_cast<int>(world_size), max_numel, static_cast<int>(element_size),
@@ -89,7 +87,7 @@ int64_t pcie_ipc_all_gather_workspace_size(int64_t world_size, int64_t max_numel
 fptr_t pcie_ipc_all_gather_init(Array<fptr_t> ipc_ptrs, int64_t rank, int64_t max_numel,
                                 int64_t element_size, int64_t max_blocks, bool enable_copy_engine) {
   const int world_size = static_cast<int>(ipc_ptrs.size());
-  check_workspace_config(world_size, max_numel, element_size, max_blocks, enable_copy_engine);
+  check_workspace_config(world_size, max_numel, element_size, max_blocks);
   TVM_FFI_ICHECK(rank >= 0 && rank < world_size) << "rank " << rank << " is out of range";
 
   int64_t ptrs[common::kMaxWorldSize];
@@ -170,14 +168,14 @@ void pcie_ipc_all_gather(fptr_t handle, TensorView inp, TensorView out, int64_t 
       << "blocks must be in (0, " << h->layout.max_blocks << "], got " << blocks;
   TVM_FFI_ICHECK(threads >= 32 && threads <= common::kMaxThreads && threads % 32 == 0)
       << "threads must be warp-aligned and in [32, " << common::kMaxThreads << "], got " << threads;
+  // This FFI accepts raw variants 0..2. Python routes compressed variants 3 and 4
+  // to pcie_ipc_lossless_ce.cu with their own IPC layout, epoch, and handle.
   TVM_FFI_ICHECK(variant >= 0 && variant < ipc::kVariantCount)
       << "variant must be in [0, " << ipc::kVariantCount << "), got " << variant;
 
   const auto algorithm = static_cast<ipc::Variant>(variant);
   TVM_FFI_ICHECK(!(algorithm == ipc::Variant::kFlatPush && h->layout.world_size != 4))
       << "kFlatPush is admitted only for world_size 4";
-  TVM_FFI_ICHECK(!(algorithm == ipc::Variant::kCopyEngine && h->layout.world_size != 8))
-      << "kCopyEngine is admitted only for world_size 8";
   if (algorithm == ipc::Variant::kCopyEngine) {
     TVM_FFI_ICHECK_EQ(blocks, 1) << "kCopyEngine requires blocks=1";
     TVM_FFI_ICHECK_EQ(threads, 32) << "kCopyEngine requires threads=32";

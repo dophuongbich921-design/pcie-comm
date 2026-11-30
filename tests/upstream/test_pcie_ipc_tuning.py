@@ -58,8 +58,7 @@ def test_candidate_rejections_match_the_documented_rules() -> None:
         for v in (
             IpcVariant.COPY_ENGINE_RING_MEMOP,
             IpcVariant.COPY_ENGINE_BUTTERFLY,
-            IpcVariant.COPY_ENGINE_RDMA_RING,
-            IpcVariant.LOSSLESS_CODEC,
+            *policy._CODEC_VARIANTS,
         )
         for b in tuning.TUNE_BLOCKS
         for t in tuning.TUNE_THREADS
@@ -74,8 +73,7 @@ def test_candidate_rejections_match_the_documented_rules() -> None:
             int(IpcVariant.COPY_ENGINE_ISLAND),
             int(IpcVariant.COPY_ENGINE_RING_MEMOP),
             int(IpcVariant.COPY_ENGINE_BUTTERFLY),
-            int(IpcVariant.COPY_ENGINE_RDMA_RING),
-            int(IpcVariant.LOSSLESS_CODEC),
+            *map(int, policy._CODEC_VARIANTS),
         )
         or (
             t[0] == int(IpcVariant.COPY_ENGINE_RING)
@@ -374,7 +372,7 @@ def test_workspace_coverage_isolates_workspace_dimensions_and_ignores_dtype(tmp_
         max_numel=6144 * 128,
         memop_supported=False,
         pipeline_supported=False,
-        rdma_signature=(),
+        pipeline_signature=(),
         codec_supported=False,
         codec_signature=(),
         _joint_check=lambda *a, **kw: None,
@@ -445,11 +443,11 @@ def test_pack_config_is_injective_over_the_candidate_space() -> None:
 
 
 @pytest.mark.parametrize("world_size", [2, 4, 8])
-def test_memop_candidate_requires_group_capability_and_single_piece(world_size):
+def test_memop_candidates_require_group_capability(world_size):
     common = dict(world_size=world_size, numel=12 * 1024 * 1024 // 2)
     legacy = set(tuning.candidate_tactics(**common, memop_supported=False))
     enabled = set(tuning.candidate_tactics(**common, memop_supported=True))
-    expected = {(6, 1, 256)} if world_size in (4, 8) else set()
+    expected = {(6, p, 256) for p in (1, 2, 4)} if world_size in (4, 8) else set()
     assert enabled - legacy == expected
     assert legacy <= enabled
     assert tuning.TUNE_RANK_ROUNDS == 3

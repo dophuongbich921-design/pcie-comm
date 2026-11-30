@@ -64,7 +64,7 @@ enum class Variant : int {
 constexpr int kVariantCount = 3;
 
 // Byte and signal offsets within one rank's CUDA IPC slab. The two SM staging
-// regions are call-level double buffers. A topology-verified TP8 workspace
+// regions are call-level double buffers. A CE-enabled workspace
 // additionally owns a dedicated CE region because a CE materialization can
 // outlive the SM staging protocol.
 struct WorkspaceLayout {
@@ -96,7 +96,7 @@ inline bool try_compute_workspace_layout(int world_size, int64_t max_numel, int 
                                          WorkspaceLayout* result) {
   if (result == nullptr || (world_size != 2 && world_size != 4 && world_size != 8) ||
       max_numel <= 0 || !ipc::valid_element_size(element_size) || max_blocks <= 0 ||
-      max_blocks > ipc::kMaxBlocks || (enable_copy_engine && world_size != kCopyEngineWorldSize) ||
+      max_blocks > ipc::kMaxBlocks ||
       static_cast<uint64_t>(max_numel) >
           static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
     return false;
@@ -141,8 +141,8 @@ inline bool try_compute_workspace_layout(int world_size, int64_t max_numel, int 
   }
 
   size_t copy_engine_flag_words = 0;
-  if (enable_copy_engine && !ipc::checked_mul_size(kCopyEngineWorldSize, kCopyEngineSignalStages,
-                                                   &copy_engine_flag_words)) {
+  if (enable_copy_engine &&
+      !ipc::checked_mul_size(world_size_value, kCopyEngineSignalStages, &copy_engine_flag_words)) {
     return false;
   }
   size_t signal_words = 0;
@@ -166,7 +166,9 @@ inline bool try_compute_workspace_layout(int world_size, int64_t max_numel, int 
                              &layout.copy_engine_offset)) {
     return false;
   }
-  layout.copy_engine_bytes = enable_copy_engine ? layout.staging_slot_bytes : 0;
+  if (enable_copy_engine)
+    layout.copy_engine_bytes =
+        world_size == kCopyEngineWorldSize ? layout.staging_slot_bytes : layout.max_payload_bytes;
   if (!ipc::checked_add_size(layout.copy_engine_offset, layout.copy_engine_bytes,
                              &layout.total_bytes) ||
       layout.total_bytes > static_cast<size_t>(std::numeric_limits<int64_t>::max()) ||
@@ -219,8 +221,8 @@ struct KernelParams {
 };
 
 struct CopyEngineBarrierParams {
-  uint64_t signal_ptrs[kCopyEngineWorldSize];
-  int rank;
+  uint64_t signal_ptrs[ipc::kMaxWorldSize];
+  int rank, world;
   size_t counter_base_word;
   size_t flag_base_word;
 };
@@ -329,7 +331,7 @@ __global__ void copy_engine_pair_barrier_kernel(CopyEngineBarrierParams params, 
   }
 }
 
-__global__ void copy_engine_retire_kernel(CopyEngineBarrierParams params) {
+__global__ void copy_engine_all_rank_barrier(CopyEngineBarrierParams params) {
   __shared__ uint32_t generation;
   uint32_t* self = copy_engine_signal_base(params, params.rank);
   if (threadIdx.x == 0) {
@@ -340,9 +342,8 @@ __global__ void copy_engine_retire_kernel(CopyEngineBarrierParams params) {
   __syncthreads();
 
   const int peer = static_cast<int>(threadIdx.x);
-  if (peer < kCopyEngineWorldSize && peer != params.rank) {
-    // The kernel starts after every local staging-to-output copy, so its
-    // release retires every read of the shared CE slot.
+  if (peer < params.world && peer != params.rank) {
+    // Publish the completion of preceding stream operations to every peer.
     __threadfence_system();
     uint32_t* remote = copy_engine_signal_base(params, peer);
     ipc::store_release_system_u32(
@@ -350,7 +351,7 @@ __global__ void copy_engine_retire_kernel(CopyEngineBarrierParams params) {
   }
   __syncthreads();
 
-  if (peer < kCopyEngineWorldSize && peer != params.rank) {
+  if (peer < params.world && peer != params.rank) {
     while (ipc::generation_pending(
         ipc::load_acquire_system_u32(self +
                                      copy_engine_flag_word(params, peer, kCopyEngineRetireStage)),
@@ -359,6 +360,11 @@ __global__ void copy_engine_retire_kernel(CopyEngineBarrierParams params) {
   }
 }
 
+// FLAT_PUSH at TP4. Follow R2's shard X2 while every source pushes its own shard.
+//   R2: X2 -> local out[2] and staging[2] on R0, R1, and R3
+//   matching CTAs rendezvous -> R0, R1, and R3 copy local staging[2] to out[2]
+// Source slots in staging are pack_stride apart (workspace capacity). Output
+// slots are shard_packs apart (the input length for this call).
 template <int WorldSize, int StaticRank>
 __global__ __launch_bounds__(ipc::kMaxThreads, 1) void flat_push_kernel(KernelParams params) {
   uint32_t* self_signal = signal_base(params, StaticRank);
@@ -397,6 +403,10 @@ __global__ __launch_bounds__(ipc::kMaxThreads, 1) void flat_push_kernel(KernelPa
   }
 }
 
+// RECURSIVE_DOUBLING on SMs. At TP8, R0 pushes all known shards to each XOR peer.
+//   sources {0} --R4--> {0,4} --R2--> {0,2,4,6} --R1--> all eight
+// Each peer barrier makes the new packs ready for forwarding. The last exchange
+// leaves the odd-numbered sources on R0 to be copied from staging into output.
 template <int WorldSize, int StaticRank>
 __global__ __launch_bounds__(ipc::kMaxThreads,
                              1) void recursive_doubling_kernel(KernelParams params) {
@@ -496,10 +506,11 @@ inline KernelParams make_kernel_params(const void* input, void* output, int64_t 
 inline CopyEngineBarrierParams make_copy_engine_barrier_params(const PeerViews& views, int rank,
                                                                const WorkspaceLayout& layout) {
   CopyEngineBarrierParams params{};
-  for (int peer = 0; peer < kCopyEngineWorldSize; ++peer) {
+  for (int peer = 0; peer < layout.world_size; ++peer) {
     params.signal_ptrs[peer] = views.signal_ptrs[peer];
   }
   params.rank = rank;
+  params.world = layout.world_size;
   params.counter_base_word = layout.copy_engine_counter_base_word;
   params.flag_base_word = layout.copy_engine_flag_base_word;
   return params;
@@ -509,6 +520,12 @@ inline int bit_reverse_3(int rank) {
   return ((rank & 1) << 2) | (rank & 2) | ((rank & 4) >> 2);
 }
 
+// COPY_ENGINE uses two schedules for raw bytes.
+//   TP2/4   input -> local IPC slot -> all ready -> pull all slots -> all reads complete
+//   TP8     exchange 1, 2, then 4 contiguous slots with XOR peers 4, 2, then 1
+//           staging [0,4,2,6,1,5,3,7] -> output [0,1,2,3,4,5,6,7] (source rank)
+// bit_reverse_3 makes each TP8 exchange one contiguous CE copy. The final
+// all-rank barrier protects the staging buffer from reuse by the next call.
 inline cudaError_t launch_copy_engine(const void* input, void* output, int64_t numel,
                                       const PeerViews& views, int rank,
                                       const WorkspaceLayout& layout, cudaStream_t stream) {
@@ -517,6 +534,28 @@ inline cudaError_t launch_copy_engine(const void* input, void* output, int64_t n
   const uint64_t local_staging = views.copy_engine_ptrs[rank];
   const CopyEngineBarrierParams barrier_params =
       make_copy_engine_barrier_params(views, rank, layout);
+
+  if (layout.world_size < kCopyEngineWorldSize) {
+    // Within a small group every rank publishes just its own shard. The
+    // second rendezvous retires all peer reads before the next publication.
+    auto error = cudaMemcpyAsync(reinterpret_cast<void*>(local_staging), input, shard_bytes,
+                                 cudaMemcpyDefault, stream);
+    if (error != cudaSuccess)
+      return error;
+    copy_engine_all_rank_barrier<<<1, 32, 0, stream>>>(barrier_params);
+    if ((error = cudaGetLastError()) != cudaSuccess)
+      return error;
+    for (int i = 0; i < layout.world_size; ++i) {
+      const int owner = (rank + i) % layout.world_size;
+      error = cudaMemcpyAsync(static_cast<char*>(output) + owner * shard_bytes,
+                              reinterpret_cast<const void*>(views.copy_engine_ptrs[owner]),
+                              shard_bytes, cudaMemcpyDefault, stream);
+      if (error != cudaSuccess)
+        return error;
+    }
+    copy_engine_all_rank_barrier<<<1, 32, 0, stream>>>(barrier_params);
+    return cudaGetLastError();
+  }
 
   cudaError_t error = cudaMemcpyAsync(
       reinterpret_cast<void*>(local_staging + static_cast<uint64_t>(slot) * shard_bytes), input,
@@ -556,7 +595,7 @@ inline cudaError_t launch_copy_engine(const void* input, void* output, int64_t n
       return error;
     }
   }
-  copy_engine_retire_kernel<<<1, 32, 0, stream>>>(barrier_params);
+  copy_engine_all_rank_barrier<<<1, 32, 0, stream>>>(barrier_params);
   return cudaGetLastError();
 }
 

@@ -1,5 +1,7 @@
 """Candidate coverage and floating-point tuning contracts; no GPU required."""
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -28,18 +30,18 @@ def test_codec_candidates_require_backend_and_obey_piece_alignment(world):
     assert IpcLaunchConfig({2: 16, 4: 4, 8: 2}[world], 64 if world == 8 else 128, variant) in codec
     assert all(_is_launchable(world, c, 128, 1 << 20) for c in codec)
     backend = object.__new__(LosslessAllReduceWorkspace)
-    backend.world_size, backend.rdma = world, world == 8
+    backend.world_size = world
     for config in codec:
         assert backend._config(config.blocks, config.threads) == (
             config.blocks,
             config.blocks + 128 * config.threads,
         )
     divisor = (1 if world == 2 else world) * 256
-    small = tuning.candidate_tactics(world, numel=divisor * 3, codec_supported=True)
-    assert {t[1] for t in small if t[0] == variant} == {1}
+    small = tuning.candidate_tactics(world, numel=divisor * 3 + 8, codec_supported=True)
+    assert {t[1] for t in small if t[0] == variant} == {c.blocks for c in codec}
     assert not any(
         t[0] == variant
-        for t in tuning.candidate_tactics(world, numel=divisor - 8, codec_supported=True)
+        for t in tuning.candidate_tactics(world, numel=divisor - 1, codec_supported=True)
     )
 
 
@@ -50,10 +52,11 @@ def test_all_registered_algorithms_are_reachable_in_a_supported_configuration():
             t[0]
             for t in tuning.candidate_tactics(
                 world,
-                numel=1 << 20,
+                numel=64 << 19,
                 profile="rootcplx-noswitch",
                 memop_supported=True,
                 pipeline_supported=True,
+                ordered_4plus4=(world == 8),
                 codec_supported=True,
             )
         )
@@ -67,10 +70,11 @@ def test_all_registered_algorithms_are_reachable_in_a_supported_configuration():
                 for c in candidate_configs(
                     spec,
                     world_size=world,
-                    shard_numel=1 << 20,
+                    shard_numel=64 << 19,
                     element_size=2,
                     max_blocks=64,
                     ordered_4plus4=world == 8,
+                    codec_supported=True,
                 )
             )
         assert covered == set(spec.variant_type)
@@ -101,7 +105,7 @@ def test_codec_cache_coverage_does_not_match_a_disabled_workspace(tmp_path):
             max_numel=1 << 20,
             memop_supported=False,
             pipeline_supported=False,
-            rdma_signature=(),
+            pipeline_signature=(),
             codec_supported=codec_supported,
             codec_signature=(),
             _joint_check=lambda *a, **kw: None,
@@ -128,7 +132,7 @@ def test_codec_cache_coverage_does_not_match_a_disabled_workspace(tmp_path):
 
 @pytest.mark.parametrize(
     "codec_supported,numel,expected_codec",
-    [(True, 4096, True), (False, 4096, False), (True, 4096 - 8, False)],
+    [(True, 4096, True), (False, 4096, False), (True, 4096 - 8, True), (True, 4095, False)],
 )
 def test_adapter_rechecks_cached_codec_capability_and_alignment(
     codec_supported, numel, expected_codec
@@ -339,7 +343,7 @@ def test_codec_kernel_revision_invalidates_previous_tuning_cache(tmp_path, monke
         max_numel=1 << 20,
         memop_supported=False,
         pipeline_supported=False,
-        rdma_signature=(),
+        pipeline_signature=(),
         codec_supported=True,
         codec_signature=(),
         _joint_check=lambda *a, **kw: None,
@@ -361,3 +365,216 @@ def test_codec_kernel_revision_invalidates_previous_tuning_cache(tmp_path, monke
     monkeypatch.undo()
     new_state = EnvelopeTuningState(tuning.AllReduceTuningAdapter(ws), cache_path=path)
     assert not new_state.covers_workspace()
+
+def test_codec_and_ce_reach_graph_timing_when_all_divisors_match():
+    from pcie_comm.comm.tuning.profiler import select_survivors
+
+    tactics = [(0, i, 128) for i in range(1, 10)] + [(7, 1, 256), (9, 1, 128)]
+    survivors = select_survivors(tactics, [0] * len(tactics), list(range(len(tactics))),
+                                 dict.fromkeys(tactics, 16), max_survivors=8)
+    assert {t[0] for t in survivors} == {0, 7, 9}
+    assert len(survivors) == 9
+
+
+@pytest.mark.parametrize("threshold", [512, 256, 0])
+def test_graph_and_eager_batch_winners_survive_reload(tmp_path, monkeypatch, threshold):
+    from pcie_comm.comm.tuning import state as state_module
+
+    path = str(tmp_path / "ar.json")
+    ws = object.__new__(PcieIpcAllReduceWorkspace)
+    ws.rank, ws.world_size, ws.group = 0, 4, None
+    ws.max_blocks, ws.max_numel = 128, 32768
+    ws.dtype, ws.device = torch.bfloat16, torch.device("cpu")
+    ws.profile, ws.memop_supported = "single-switch", False
+    ws._handle, ws._stream = 1, None
+    ws.elem_size = 2
+    contracts = []
+
+    def joint(contract, what, **kwargs):
+        contracts.append(contract)
+        if contract["error"]:
+            raise ValueError(contract["error"])
+
+    ws._joint_check = joint
+    adapter = tuning.AllReduceTuningAdapter(ws)
+
+    def reload():
+        ws._tuning_state = EnvelopeTuningState(
+            adapter, cache_path=path, tune_batches=(256, 512, 1024)
+        )
+
+    reload()
+    raw_seed = (int(IpcVariant.UNSTAGED), 1, 128)
+    graph = (int(IpcVariant.STAGED), 1, 256)
+    eager = (int(IpcVariant.COPY_ENGINE_RING), 1, 256)
+    measured = set()
+
+    def measure(adapter, payload_bytes, dtype, *, use_cuda_graph, **kwargs):
+        measured.add((payload_bytes, use_cuda_graph))
+        return {raw_seed: 9000, graph if use_cuda_graph else eager: 1000}
+
+    # Load the previous graph-only format and preserve other workspace entries on upgrade.
+    legacy = compile_envelope(
+        {16384: {graph: 2000}}, {graph: 16}, min_bytes=16, max_bytes=65536, base_divisor=16
+    ).to_dict()
+    key = ws._tuning_state.signature_key()
+    other = '["another-workspace"]'
+    Path(path).write_text(
+        json.dumps({"format_version": 2, "envelopes": {key: legacy, other: legacy}})
+    )
+    reload()
+    assert ws.tuning_envelope(batch=1024).select(16384) == graph
+
+    monkeypatch.setattr(state_module, "profile_payload", measure)
+    options = {} if threshold == 512 else {"cudagraph_max_batch": threshold}
+    result = ws.tune([8, 16, 32], **options)
+    assert any(c.get("cudagraph_max_batch") == threshold for c in contracts)
+    for (batch, hidden), config in result.items():
+        assert (batch * hidden * 2, batch <= threshold) in measured
+        assert tuning.config_to_tactic(config) == (graph if batch <= threshold else eager)
+    if threshold == 0:
+        assert not any(graph_mode for _, graph_mode in measured)
+
+    reload()
+    # All of these inputs have the same byte count. Keep the runtime cache hot
+    # while crossing the threshold in both directions, including a 3-D input.
+    for shape in ((256, 32), (512, 16), (1024, 8), (32, 32, 8), (8192,), (256, 32)):
+        inp = torch.empty(shape, dtype=ws.dtype)
+        batch = inp.numel() // inp.shape[-1]
+        expected = graph if batch <= threshold else eager
+        assert tuning.config_to_tactic(ws.tuned_launch_config(inp)) == expected
+        assert ws.tuning_envelope(batch=batch).select(inp.numel() * 2) == expected
+
+    previous = Path(path).read_bytes()
+    assert json.loads(previous)["envelopes"][other] == legacy
+
+    def fail(*args, **kwargs):
+        if not kwargs["use_cuda_graph"]:
+            raise RuntimeError("injected eager failure")
+        return measure(*args, **kwargs)
+
+    monkeypatch.setattr(state_module, "profile_payload", fail)
+    with pytest.raises(RuntimeError, match="injected eager failure"):
+        ws.tune([8, 16], cudagraph_max_batch=256)
+    assert Path(path).read_bytes() == previous
+    assert ws.tuning_envelope(batch=512).select(16384) == (graph if 512 <= threshold else eager)
+    for invalid in (-1, 1.5, None):
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            ws.tune([8], cudagraph_max_batch=invalid)
+
+
+def test_eager_timing_launches_each_iteration_and_waits_for_completion(monkeypatch):
+    from contextlib import nullcontext
+    from pcie_comm.comm.tuning import profiler
+
+    events = []
+    adapter = SimpleNamespace(group=None, launch=lambda *args: events.append("launch"))
+    inp = SimpleNamespace(device=torch.device("cuda"))
+    stream = SimpleNamespace(synchronize=lambda: events.append("sync"))
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: pytest.fail("captured eager timing"))
+    monkeypatch.setattr(profiler, "_barrier", lambda _: events.append("barrier"))
+    monkeypatch.setattr(profiler, "_group_device", lambda *_: torch.device("cpu"))
+    # Sorted times are [10, 20, 70, 400]. The benchmark uses the upper median.
+    stamps = iter((100, 120, 200, 600, 650, 660, 700, 770))
+    group = object()
+
+    def clock():
+        events.append("clock")
+        return next(stamps)
+
+    def worst_rank(timing, ranks):
+        assert ranks is group and timing.item() == 70
+        timing.fill_(81)
+
+    monkeypatch.setattr(profiler.time, "perf_counter_ns", clock)
+    monkeypatch.setattr(profiler, "reduce_timings", worst_rank)
+    ns = profiler._time_tactic_ns(adapter, inp, None, (), 2, 4, group, stream, False)
+    assert ns == 81
+    assert events == ["launch", "launch", "sync", "barrier", "sync"] + [
+        "clock", "launch", "sync", "clock"
+    ] * 4
+
+
+@pytest.mark.parametrize("threshold,graph_allowed", [("omitted", False), (0, False), (512, True)])
+@pytest.mark.parametrize("include_small", [False, True])
+def test_large_all_reduce_tune_uses_eager_by_default(tmp_path, monkeypatch, threshold, graph_allowed, include_small):
+    from pcie_comm.comm.tuning import state as state_module
+
+    size = 64 << 20
+    ws = object.__new__(PcieIpcAllReduceWorkspace)
+    ws.rank, ws.world_size, ws.group = 0, 8, None
+    ws.max_blocks, ws.max_numel = 128, size // 2
+    ws.dtype, ws.device = torch.bfloat16, torch.device("cpu")
+    ws.profile, ws.memop_supported = "two-islands", False
+    ws._handle, ws._stream = 1, None
+    ws.elem_size = 2
+    ws._joint_check = lambda *args, **kwargs: None
+    ws._tuning_state = EnvelopeTuningState(
+        tuning.AllReduceTuningAdapter(ws), cache_path=str(tmp_path / "ar.json")
+    )
+    modes = []
+    def measure(adapter, payload_bytes, dtype, *, use_cuda_graph, **kwargs):
+        modes.append((payload_bytes, use_cuda_graph))
+        tactic = (int(IpcVariant.UNSTAGED), 1, 128) if use_cuda_graph else (int(IpcVariant.STAGED), 4, 256)
+        return {tactic: 1000}
+
+    monkeypatch.setattr(state_module, "profile_payload", measure)
+    kwargs = {} if threshold == "omitted" else {"cudagraph_max_batch": threshold}
+    ws.tune(min_bytes=size - (16 if include_small else 0), max_bytes=size, **kwargs)
+    assert modes and ((size, True) in modes) == graph_allowed
+    if include_small:
+        assert ((size - 16, True) in modes) == (threshold != 0)
+    # The 1-D input has batch 1. Even this small batch must use the eager winner for a large payload.
+    wanted = IpcVariant.UNSTAGED if graph_allowed else IpcVariant.STAGED
+    ws._tuning_state = EnvelopeTuningState(
+        tuning.AllReduceTuningAdapter(ws), cache_path=str(tmp_path / "ar.json")
+    )
+    assert ws.tuned_launch_config(torch.empty(ws.max_numel, dtype=ws.dtype)).variant == wanted
+
+
+@pytest.mark.parametrize("existing_graph", [False, True])
+def test_large_only_auto_ar_fit_does_not_replace_small_batch_policy(tmp_path, monkeypatch, existing_graph):
+    from pcie_comm.comm.tuning import state as state_module
+
+    limit = 64 << 20
+    ws = object.__new__(PcieIpcAllReduceWorkspace)
+    ws.rank, ws.world_size, ws.group = 0, 8, None
+    ws.max_blocks, ws.max_numel = 128, limit // 2
+    ws.dtype, ws.device = torch.bfloat16, torch.device("cpu")
+    ws.profile, ws.memop_supported = "two-islands", False
+    ws.elem_size, ws._handle, ws._stream = 2, 1, None
+    ws._joint_check = lambda *args, **kwargs: None
+
+    def reload():
+        ws._tuning_state = EnvelopeTuningState(
+            tuning.AllReduceTuningAdapter(ws), cache_path=str(tmp_path / "auto.json")
+        )
+
+    graph = (int(IpcVariant.UNSTAGED), 1, 128)
+    eager = (int(IpcVariant.STAGED), 4, 256)
+    def measure(adapter, size, dtype, *, use_cuda_graph, **kwargs):
+        assert not use_cuda_graph or size < limit
+        return {graph if use_cuda_graph else eager: 100}
+
+    monkeypatch.setattr(state_module, "profile_payload", measure)
+    reload()
+    small = torch.empty(256, dtype=ws.dtype)
+    large = torch.empty(ws.max_numel, dtype=ws.dtype)
+    if existing_graph:
+        ws.tune(min_bytes=512, max_bytes=512)
+    expected = tuning.tactic_to_config(graph) if existing_graph else ws.launch_config(small)
+    assert ws.tuned_launch_config(small) == expected
+    ws.tune(min_bytes=limit, max_bytes=limit)
+    for fresh_process in (False, True):
+        if fresh_process:
+            if not existing_graph:
+                # Old v3 auto caches used cutoff zero for a large-only fit.
+                path = tmp_path / "auto.json"
+                data = json.loads(path.read_text())
+                next(iter(data["envelopes"].values()))["cudagraph_max_batch"] = 0
+                path.write_text(json.dumps(data))
+            reload()
+        assert (ws.tuning_envelope(batch=1) is not None) == existing_graph
+        assert ws.tuned_launch_config(large) == tuning.tactic_to_config(eager)
+        assert ws.tuned_launch_config(small) == expected

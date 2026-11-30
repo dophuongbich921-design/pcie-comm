@@ -340,6 +340,10 @@ __device__ __forceinline__ void block_mask_barrier(const KernelParams& params,
   __syncthreads();
 }
 
+// FLAT_CYCLIC at TP2/4. Each input contains a contribution to R1's output shard C1.
+//   input[C1] on each rank -> per-source slots on R1 -> CTA barrier -> FP32 sum -> R1.out
+// R1 reads its own C1 locally. One barrier follows the writes to all destinations.
+// Each rank emits only the shard it owns.
 template <typename T, int WorldSize, int Rank>
 __global__ __launch_bounds__(kMaxThreads, 1) void flat_cyclic_kernel(KernelParams params) {
   const uint32_t slot = select_staging_slot<Rank>(params);
@@ -380,6 +384,10 @@ __global__ __launch_bounds__(kMaxThreads, 1) void flat_cyclic_kernel(KernelParam
   }
 }
 
+// FLAT_ONE_PACK at TP2/4. Each active thread handles one pack per batch.
+//   keep local term in registers -> push packs to owners -> barrier -> add received packs
+// Tail threads skip loads and stores but must enter the barrier. Returning early
+// would leave the rest of the CTA waiting.
 template <typename T, int WorldSize, int Rank>
 __global__ __launch_bounds__(kMaxThreads, 1) void flat_one_pack_kernel(KernelParams params) {
   const uint32_t slot = select_staging_slot<Rank>(params);
@@ -429,6 +437,11 @@ __global__ __launch_bounds__(kMaxThreads, 1) void flat_one_pack_kernel(KernelPar
   }
 }
 
+// TOPOLOGY_CYCLIC at TP8. Paired owners handle two shards at the same island-local position.
+//   island 0 contributes C1,C5 -> R1 --island sum for C5--> R5 -> R5.out (global C5)
+//   island 1 contributes C1,C5 -> R5 --island sum for C1--> R1 -> R1.out (global C1)
+// Only the shard needed by the other island crosses the link. Island sums accumulate
+// in FP32. The sender casts the partial sum to T before the receiving owner adds it.
 template <typename T, int Rank>
 __global__ __launch_bounds__(kMaxThreads,
                              1) void topology_4plus4_cyclic_kernel(KernelParams params) {
@@ -514,6 +527,10 @@ __global__ __launch_bounds__(kMaxThreads,
   }
 }
 
+// TOPOLOGY_ONE_PACK at TP8 batches the same shard pair. Each active thread has two FP32 sums.
+//   push within island -> island barrier -> keep one sum and send the other -> pair barrier -> add
+// The retained sum stays in registers across the pair barrier. Inactive tail threads
+// must participate in both barriers.
 template <typename T, int Rank>
 __global__ __launch_bounds__(kMaxThreads,
                              1) void topology_4plus4_one_pack_kernel(KernelParams params) {

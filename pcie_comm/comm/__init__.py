@@ -5,8 +5,7 @@ from .pcie_ipc_ag_policy import (
     get_pcie_ipc_all_gather_launch_config,
 )
 from .pcie_ipc_ar import PcieIpcAllReduceWorkspace
-from .pcie_ipc_lossless import LosslessAllReduceWorkspace
-from .pcie_ipc_pipeline import RdmaRingConfig
+from .pcie_ipc_lossless import LosslessAllGatherWorkspace, LosslessAllReduceWorkspace
 from .pcie_ipc_policy import IpcLaunchConfig, IpcVariant, get_pcie_ipc_launch_config
 from .pcie_ipc_rs import PcieIpcReduceScatterWorkspace
 from .pcie_ipc_rs_policy import (
@@ -22,6 +21,7 @@ __all__ = [
     "EnvelopeInterval",
     "IpcLaunchConfig",
     "IpcVariant",
+    "LosslessAllGatherWorkspace",
     "LosslessAllReduceWorkspace",
     "PcieIpcAllGatherLaunchConfig",
     "PcieIpcAllGatherVariant",
@@ -30,7 +30,6 @@ __all__ = [
     "PcieIpcReduceScatterLaunchConfig",
     "PcieIpcReduceScatterVariant",
     "PcieIpcReduceScatterWorkspace",
-    "RdmaRingConfig",
     "get_pcie_ipc_all_gather_launch_config",
     "get_pcie_ipc_launch_config",
     "get_pcie_ipc_reduce_scatter_launch_config",
