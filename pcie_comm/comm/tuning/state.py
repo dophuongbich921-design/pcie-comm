@@ -398,13 +398,8 @@ class EnvelopeTuningState:
                 default_lo = min(extra_points)
                 default_hi = max(extra_points) if self.tune_batches is not None else capacity_bytes
             else:
-                if self.tune_batches is not None:
-                    # Honour explicit constructor tune_batches if user called tune() directly
-                    default_lo = self.adapter.base_divisor_bytes
-                    default_hi = capacity_bytes
-                else:
-                    default_lo = self.adapter.base_divisor_bytes
-                    default_hi = capacity_bytes
+                default_lo = self.adapter.base_divisor_bytes
+                default_hi = capacity_bytes
 
             lo_req = default_lo if min_bytes is None else int(min_bytes)
             hi_req = default_hi if max_bytes is None else int(max_bytes)

@@ -135,13 +135,13 @@ class PcieIpcAllReduceWorkspace:
         else:
             self.elem_size = torch.empty((), dtype=dtype).element_size()
             pack_elems = PACK_BYTES // self.elem_size
-            if max_numel <= 0 or max_numel % pack_elems != 0:
+            if type(max_numel) is not int or max_numel <= 0 or max_numel % pack_elems != 0:
                 error = (
                     f"max_numel must be a positive multiple of {pack_elems} "
-                    f"for {dtype}, got {max_numel}"
+                    f"for {dtype}, got {max_numel!r}"
                 )
-            elif max_blocks <= 0:
-                error = f"max_blocks must be positive, got {max_blocks}"
+            elif type(max_blocks) is not int or max_blocks <= 0:
+                error = f"max_blocks must be positive, got {max_blocks!r}"
 
         if error is None:
             try:
@@ -304,6 +304,8 @@ class PcieIpcAllReduceWorkspace:
         config: Optional[IpcLaunchConfig] = None,
         enable_pdl: bool = False,
     ) -> torch.Tensor:
+        if self._handle is None:
+            raise RuntimeError("workspace has been destroyed")
         if config is None:
             config = self.tuned_launch_config(inp)
             if config is None:
@@ -311,17 +313,39 @@ class PcieIpcAllReduceWorkspace:
                     f"unsupported shape {tuple(inp.shape)} dtype {inp.dtype} "
                     f"at {self.world_size} ranks; check supports() first"
                 )
-        self._check_stream()
+        elif self.launch_config(inp) is None:
+            raise ValueError(
+                f"unsupported shape {tuple(inp.shape)} dtype {inp.dtype} "
+                f"at {self.world_size} ranks; check supports() first"
+            )
+        elif not isinstance(config, IpcLaunchConfig):
+            raise TypeError("config must be an IpcLaunchConfig")
         if inp.device != self.device:
             raise ValueError(
                 f"input is on {inp.device} but the workspace was built on {self.device}"
             )
         if out is None:
             out = torch.empty_like(inp)
-        elif out.device != self.device:
-            raise ValueError(
-                f"output is on {out.device} but the workspace was built on {self.device}"
-            )
+        else:
+            if out.device != self.device:
+                raise ValueError(
+                    f"output is on {out.device} but the workspace was built on {self.device}"
+                )
+            if out.dtype is not inp.dtype:
+                raise ValueError(f"output dtype must be {inp.dtype}, got {out.dtype}")
+            if tuple(out.shape) != tuple(inp.shape):
+                raise ValueError(
+                    f"output shape must be {tuple(inp.shape)}, got {tuple(out.shape)}"
+                )
+            if not out.is_contiguous():
+                raise ValueError("output must be contiguous")
+            in_begin = inp.data_ptr()
+            in_end = in_begin + inp.numel() * inp.element_size()
+            out_begin = out.data_ptr()
+            out_end = out_begin + out.numel() * out.element_size()
+            if max(in_begin, out_begin) < min(in_end, out_end):
+                raise ValueError("input and output must not overlap or alias")
+        self._check_stream()
         self._launch(inp, out, config, enable_pdl)
         return out
 

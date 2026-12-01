@@ -65,3 +65,36 @@ def test_upstream_extractor_cannot_overwrite_maintained_sources():
     )
     assert result.returncode != 0
     assert "must not overwrite maintained code" in result.stderr
+
+
+def test_managed_autotune_default_cache_root_honors_env(monkeypatch, tmp_path):
+    from pcie_comm.autotune_cache import get_default_cache_root
+    from pcie_comm.comm._ag_rs import tuning as ag_rs_tuning
+    from pcie_comm.comm import pcie_ipc_ag as ag_mod
+    from pcie_comm.comm import pcie_ipc_tuning as ar_tuning
+    import torch
+
+    monkeypatch.delenv("PCIE_COMM_AUTOTUNE_CACHE_DIR", raising=False)
+    monkeypatch.delenv("PCIE_COMM_AUTOTUNE_DIR", raising=False)
+    monkeypatch.setenv("PCIE_COMM_CACHE_DIR", str(tmp_path / "root"))
+    assert get_default_cache_root() == tmp_path / "root" / "autotune"
+    assert ar_tuning.default_cache_path(4) == str(
+        tmp_path / "root" / "autotune" / "pcie_ipc_all_reduce_ws4.json"
+    )
+    assert ag_rs_tuning.default_cache_path(
+        ag_mod._TUNING_SPEC, 4, torch.bfloat16, "fp"
+    ) == str(tmp_path / "root" / "autotune" / "pcie_ipc_all_gather_ws4_bfloat16_fp.json")
+
+    monkeypatch.setenv("PCIE_COMM_AUTOTUNE_DIR", str(tmp_path / "override"))
+    assert get_default_cache_root() == tmp_path / "override"
+
+
+def test_benchmark_modules_import_as_package():
+    import importlib
+
+    for mod in (
+        "benchmarks.bench_collectives",
+        "benchmarks.bench_tp8_islands",
+        "benchmarks.check_tp8_eager_selection",
+    ):
+        importlib.import_module(mod)

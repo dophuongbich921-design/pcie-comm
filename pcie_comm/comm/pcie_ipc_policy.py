@@ -176,6 +176,12 @@ def _is_launchable(
 
     Shape-aware checks accept positive payloads of whole 16-byte packs.
     """
+    if (
+        type(config.blocks) is not int
+        or type(config.threads) is not int
+        or not isinstance(config.variant, IpcVariant)
+    ):
+        return False
     if config.variant in _ISLAND_CODEC_VARIANTS and world_size != 8:
         return False
     if config.variant in _CODEC_VARIANTS:
@@ -184,10 +190,8 @@ def _is_launchable(
         pieces, grid = config.blocks, config.threads
         low, high = (4, 2048)
         if (
-            not isinstance(pieces, int)
-            or not 0 < pieces <= CODEC_MAX_PIECES[world_size]
+            not 0 < pieces <= CODEC_MAX_PIECES[world_size]
             or pieces & (pieces - 1)
-            or not isinstance(grid, int)
             or not low <= grid <= high
         ):
             return False

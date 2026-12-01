@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from functools import lru_cache
-import os
-import pathlib
 from typing import Optional, Sequence, Tuple
 
 import torch
@@ -253,14 +251,9 @@ def cache_key_extras(
 
 
 def default_cache_path(world_size: int) -> str:
-    override = os.getenv("PCIE_COMM_AUTOTUNE_DIR")
-    if override:
-        base = pathlib.Path(override)
-    else:
-        from ..jit.env import PCIE_COMM_WORKSPACE_DIR
+    from ..jit.env import get_autotune_dir
 
-        base = PCIE_COMM_WORKSPACE_DIR / "autotune"
-    return str(base / f"pcie_ipc_all_reduce_ws{world_size}.json")
+    return str(get_autotune_dir() / f"pcie_ipc_all_reduce_ws{world_size}.json")
 
 
 class AllReduceTuningAdapter:

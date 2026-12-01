@@ -62,7 +62,7 @@ def is_confidential_compute() -> bool:
         finally:
             pynvml.nvmlShutdown()
     except Exception as e:
-        logger.debug("[Flashinfer]: Confidential-compute detection failed: %r", e)
+        logger.debug("[pcie_comm]: Confidential-compute detection failed: %r", e)
         return False
 
 

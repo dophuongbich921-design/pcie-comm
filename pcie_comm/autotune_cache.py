@@ -158,12 +158,12 @@ class MeasurementPolicy:
 
 def get_default_cache_root() -> pathlib.Path:
     """Return the managed autotune cache root (env override or default)."""
-    override = os.getenv("PCIE_COMM_AUTOTUNE_CACHE_DIR")
+    override = os.getenv("PCIE_COMM_AUTOTUNE_CACHE_DIR") or os.getenv("PCIE_COMM_AUTOTUNE_DIR")
     if override:
-        return pathlib.Path(override)
+        return pathlib.Path(override).expanduser()
     from .jit import env as jit_env
 
-    return jit_env.PCIE_COMM_CACHE_DIR / "autotune"
+    return jit_env.get_cache_dir() / "autotune"
 
 
 def _canonical_json(obj: Any) -> str:

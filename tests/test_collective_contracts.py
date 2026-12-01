@@ -205,3 +205,59 @@ def test_envelope_tuner_selects_and_dispatches_codec_without_explicit_config(tmp
     inp = torch.ones(4, 1024, dtype=torch.bfloat16)
     ws.all_reduce(inp)
     assert dispatched[-1].variant == IpcVariant.LOSSLESS_CODEC
+
+
+def test_all_public_workspaces_support_context_manager():
+    import pcie_comm
+
+    workspaces = [
+        getattr(pcie_comm, name) for name in pcie_comm.__all__ if name.endswith("Workspace")
+    ]
+    assert len(workspaces) == 5
+    for cls in workspaces:
+        destroyed = []
+        ws = object.__new__(cls)
+        ws.destroy = lambda: destroyed.append(True)
+        with ws as entered:
+            assert entered is ws
+        assert destroyed == [True]
+
+
+def test_all_reduce_validates_destroyed_output_overlap_and_bool_configs():
+    from pcie_comm.comm.pcie_ipc_lossless import LosslessAllReduceWorkspace
+    from pcie_comm.comm.pcie_ipc_policy import _is_launchable
+
+    assert not _is_launchable(4, IpcLaunchConfig(True, 256, IpcVariant.STAGED), 128)
+    assert not _is_launchable(4, IpcLaunchConfig(2, True, IpcVariant.LOSSLESS_CODEC), 128)
+
+    lossless = object.__new__(LosslessAllReduceWorkspace)
+    lossless.world_size = 4
+    with pytest.raises(ValueError, match="pieces"):
+        lossless._config(True, 128)
+    with pytest.raises(ValueError, match="grid"):
+        lossless._config(2, True)
+
+    seed = IpcLaunchConfig(1, 256, IpcVariant.STAGED)
+    ws = object.__new__(PcieIpcAllReduceWorkspace)
+    ws._handle = None
+    ws.device = torch.device("cpu")
+    ws.dtype = torch.bfloat16
+    ws.elem_size = 2
+    ws.world_size = 4
+    ws.max_numel = 64
+    ws.max_blocks = 128
+    ws._stream = None
+
+    inp = torch.ones(2, 8, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="destroyed"):
+        ws.all_reduce(inp, config=seed)
+
+    ws._handle = 1
+    ws._check_stream = lambda: None
+    ws._launch = lambda x, y, cfg, enable_pdl=False: y.copy_(x)
+    with pytest.raises(ValueError, match="overlap"):
+        ws.all_reduce(inp, out=inp, config=seed)
+    with pytest.raises(ValueError, match="shape"):
+        ws.all_reduce(inp, out=torch.empty(1, 16, dtype=torch.bfloat16), config=seed)
+    with pytest.raises(ValueError, match="dtype"):
+        ws.all_reduce(inp, out=torch.empty(2, 8, dtype=torch.float16), config=seed)

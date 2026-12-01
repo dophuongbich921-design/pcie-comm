@@ -12,7 +12,7 @@ import functools
 import torch
 import torch.distributed as dist
 
-from ..jit.core import JitSpec
+from ..jit.comm import gen_pcie_ipc_lossless_module
 from ._ag_rs.topology import resolve_pcie_ipc_ag_rs_topology
 from .runtime.constants import CODEC_MAX_PIECES
 from .runtime.lifecycle import bind_stream, joint_check
@@ -21,8 +21,7 @@ from .pcie_ipc_pipeline import PipelineWorkspace
 
 @functools.cache
 def get_lossless_module():
-    name = "pcie_ipc_lossless_ce"
-    return JitSpec(name, (name + ".cu",)).build_and_load()
+    return gen_pcie_ipc_lossless_module().build_and_load()
 
 
 class _LosslessWorkspace(PipelineWorkspace):
@@ -31,7 +30,7 @@ class _LosslessWorkspace(PipelineWorkspace):
 
     def __init__(self, group, max_numel, *, fuse_wait=False, schedule=None):
         valid = (
-            isinstance(max_numel, int)
+            type(max_numel) is int
             and 0 < max_numel <= ((1 << 63) - 1 - 32768) // self._capacity_factor
             and max_numel % 8 == 0
         )
@@ -73,7 +72,7 @@ class _LosslessWorkspace(PipelineWorkspace):
         return get_lossless_module()
 
     def _workspace_nbytes(self, max_numel):
-        if not isinstance(max_numel, int) or max_numel <= 0 or max_numel % 8:
+        if type(max_numel) is not int or max_numel <= 0 or max_numel % 8:
             raise ValueError("max_numel must be a positive multiple of 8")
         size = getattr(self.module, self._size_name)
         return size(max_numel, self.world_size)
@@ -82,10 +81,10 @@ class _LosslessWorkspace(PipelineWorkspace):
         grid = (64 if self.world_size == 8 else 128) if grid is None else grid
         pieces = {2: 16, 4: 4, 8: 2}[self.world_size] if pieces is None else pieces
         limit = CODEC_MAX_PIECES[self.world_size]
-        if not isinstance(pieces, int) or not 0 < pieces <= limit or pieces & (pieces - 1):
+        if type(pieces) is not int or not 0 < pieces <= limit or pieces & (pieces - 1):
             raise ValueError(f"pieces must be a power of two from 1 through {limit}")
         low, high = (4, 2048)
-        if not isinstance(grid, int) or not low <= grid <= high:
+        if type(grid) is not int or not low <= grid <= high:
             raise ValueError(f"grid must be an integer from {low} through {high}")
         return pieces, pieces + 128 * grid
 

@@ -8,7 +8,10 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from bench_collectives import time_callable
+try:
+    from .bench_collectives import time_callable
+except ImportError:
+    from bench_collectives import time_callable
 from pcie_comm import PcieIpcAllGatherWorkspace, PcieIpcAllReduceWorkspace
 from pcie_comm.comm import (
     IpcLaunchConfig,

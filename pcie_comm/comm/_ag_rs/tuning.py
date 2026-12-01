@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
-import os
-from pathlib import Path
 from typing import Callable, Dict, Generic, List, Optional, Protocol, Sequence, Tuple, TypeVar
 
 import torch
@@ -82,16 +80,12 @@ def default_cache_path(
     dtype: torch.dtype,
     placement_fingerprint: str,
 ) -> str:
-    override = os.getenv("PCIE_COMM_AUTOTUNE_DIR")
-    if override:
-        base = Path(override)
-    else:
-        from ...jit.env import PCIE_COMM_WORKSPACE_DIR
+    from ...jit.env import get_autotune_dir
 
-        base = PCIE_COMM_WORKSPACE_DIR / "autotune"
     dtype_name = str(dtype).removeprefix("torch.")
     placement = placement_fingerprint or "unknown"
-    return str(base / f"{spec.cache_stem}_ws{world_size}_{dtype_name}_{placement}.json")
+    filename = f"{spec.cache_stem}_ws{world_size}_{dtype_name}_{placement}.json"
+    return str(get_autotune_dir() / filename)
 
 
 def config_to_tactic(config: _Config) -> Tactic:

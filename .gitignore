@@ -4,6 +4,8 @@ __pycache__/
 *.so
 *.dylib
 *.egg-info/
+*.egg
+.eggs/
 build/
 dist/
 .pytest_cache/

@@ -14,7 +14,9 @@ import os
 from pathlib import Path
 import platform
 import shlex
+import shutil
 import subprocess
+import sys
 import sysconfig
 
 logger = logging.getLogger("pcie_comm")
@@ -28,15 +30,28 @@ def cache_stats():
 
 
 def cache_roots():
-    from .env import PCIE_COMM_WORKSPACE_DIR
+    from .env import get_cache_dir
 
     raw = os.environ.get("PCIE_COMM_JIT_CACHE_DIR", os.environ.get("DJ_JIT_CACHE_DIR"))
     if raw is None:
-        return (str(PCIE_COMM_WORKSPACE_DIR / "jit"),)
+        return (str((get_cache_dir() / "jit").resolve()),)
     paths = raw.split(os.pathsep)
     if not all(paths):
         raise ValueError("JIT cache search path contains an empty component")
     return tuple(str(Path(p).expanduser().resolve()) for p in paths)
+
+
+def _ninja_bin_dir() -> str | None:
+    if shutil.which("ninja") is not None:
+        return None
+    for cand in (
+        Path(sys.executable).parent,
+        Path(sys.executable).resolve().parent,
+        Path(sys.prefix) / "bin",
+    ):
+        if shutil.which("ninja", path=str(cand)) is not None:
+            return str(cand)
+    return None
 
 
 def file_fingerprints(paths, root):
@@ -189,17 +204,28 @@ def _build_and_load(spec, roots):
         # Supplying a private build_directory bypasses TVM FFI's global cache
         # and interprocess lock. Publication belongs solely to DeepJIT.
         includes = [str(PACKAGE / "include"), str(PACKAGE / "csrc")]
-        tvm_ffi.cpp.build(
-            name="module",
-            cpp_files=[] if spec.cuda else list(map(str, sources)),
-            cuda_files=list(map(str, sources)) if spec.cuda else [],
-            extra_cflags=cflags,
-            extra_cuda_cflags=cuda_flags,
-            extra_ldflags=ldflags,
-            extra_include_paths=includes,
-            build_directory=str(directory),
-            backend="cuda" if spec.cuda else None,
-        )
+        extra_bin = _ninja_bin_dir()
+        prev_path = os.environ.get("PATH")
+        if extra_bin is not None:
+            os.environ["PATH"] = f"{extra_bin}{os.pathsep}{prev_path}" if prev_path else extra_bin
+        try:
+            tvm_ffi.cpp.build(
+                name="module",
+                cpp_files=[] if spec.cuda else list(map(str, sources)),
+                cuda_files=list(map(str, sources)) if spec.cuda else [],
+                extra_cflags=cflags,
+                extra_cuda_cflags=cuda_flags,
+                extra_ldflags=ldflags,
+                extra_include_paths=includes,
+                build_directory=str(directory),
+                backend="cuda" if spec.cuda else None,
+            )
+        finally:
+            if extra_bin is not None:
+                if prev_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = prev_path
 
     path = get_or_build_artifact(spec.name, description, build, roots=roots)
     return _load_module(str(path))

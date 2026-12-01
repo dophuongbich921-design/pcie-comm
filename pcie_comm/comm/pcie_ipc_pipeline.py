@@ -139,3 +139,9 @@ class PipelineWorkspace:
         if self.rank == 0 and self._flag_dir:
             shutil.rmtree(self._flag_dir)
             self._flag_dir = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.destroy()

@@ -14,7 +14,10 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
-from bench_collectives import encoded_piece_counts, time_callable
+try:
+    from .bench_collectives import encoded_piece_counts, time_callable
+except ImportError:
+    from bench_collectives import encoded_piece_counts, time_callable
 
 from pcie_comm import PcieIpcAllGatherWorkspace, PcieIpcAllReduceWorkspace
 from pcie_comm.comm import IpcVariant, PcieIpcAllGatherVariant
