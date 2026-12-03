@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from pcie_comm.autotuner import _json_to_tactic, _tactic_to_json
 from pcie_comm.comm import pcie_ipc_policy as policy
 from pcie_comm.comm import pcie_ipc_tuning as tuning
 from pcie_comm.comm.pcie_ipc_policy import (
@@ -300,14 +299,6 @@ def test_the_grid_can_express_every_measured_winner() -> None:
     for world_size, winners in sorted(_MEASURED_WINNERS.items()):
         unreachable = sorted(set(winners) - set(tuning.candidate_tactics(world_size)))
         assert not unreachable
-
-
-@pytest.mark.parametrize("world_size", _WORLD_SIZES)
-def test_tactics_survive_the_persistence_round_trip(world_size: int) -> None:
-    for tactic in tuning.candidate_tactics(world_size):
-        encoded = json.loads(json.dumps(_tactic_to_json(tactic)))
-        assert _json_to_tactic(encoded) == tactic
-    assert _json_to_tactic(json.loads(json.dumps(_tactic_to_json(-1)))) == -1
 
 
 def test_tactic_codec_round_trips_and_rejects_nonsense() -> None:

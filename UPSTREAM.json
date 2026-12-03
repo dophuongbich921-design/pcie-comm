@@ -3,25 +3,6 @@
     "repository": "https://github.com/flashinfer-ai/flashinfer",
     "commit": "595bc5746cd57efc0006ff888b4bf8144f8235b9",
     "files": {
-      "pcie_comm/autotuner/__init__.py": {
-        "source": "flashinfer/autotuner/__init__.py",
-        "source_sha256": "79d067053b016e29a10d196edc186b027084685bc6d952e2466b878cb03ce5f6",
-        "vendored_sha256": "af1d0cb2f22b011e7238c4c8bc9a7f95869ff0deda71a42ec447487852394617",
-        "adaptation": "namespace; remove optional API tracing decorators"
-      },
-      "pcie_comm/autotuner/initializers.py": {
-        "source": "flashinfer/autotuner/initializers.py",
-        "source_sha256": "4c10d847cf9d4e6404ae3f88c6ddc3acf9fd993d18ff140d3f48e6e78b6c80d2",
-        "vendored_sha256": "986de866300eef01b8176ecc1783a2219bc75f86f3ed184e55e24f56030db93c",
-        "adaptation": "namespace; remove optional API tracing decorators"
-      },
-      "pcie_comm/autotuner/autotuner.py": {
-        "source": "flashinfer/autotuner/autotuner.py",
-        "source_sha256": "af7eff96a4f5492bbef6c315f150648583c6721001134ef9f43dd93ce16ba699",
-        "vendored_sha256": "b5ac3f605b2ed5e2eec6392c01479a66f57f2c52a24dc72b0978c1c975ac741e",
-        "adaptation": "namespace; remove optional API tracing decorators; independent pcie_comm_version cache metadata; local maintenance references",
-        "initial_vendored_sha256": "d3490dd033f465f20bc45141b6e18daf61268d2abdd225ac379f4da08be44dfd"
-      },
       "pcie_comm/comm/pcie_ipc_policy.py": {
         "source": "flashinfer/comm/pcie_ipc_policy.py",
         "source_sha256": "763c455733ef58691f0f5d0d099944e602300a0a57560a9844e596d3ca928d97",
@@ -130,20 +111,6 @@
         "source_sha256": "c2f705b0638dda6fbe44c5246847830c86c041aed1e5002dcb6f429a53a35157",
         "vendored_sha256": "41c4d2b725aad3a46eb1ee4f5e9535a99050fb3bb7ba6c9a45bab822b0a8a897",
         "adaptation": "namespace; remove optional API tracing decorators"
-      },
-      "pcie_comm/autotune_cache.py": {
-        "source": "flashinfer/autotune_cache.py",
-        "source_sha256": "37615f796e489ea7126c14cf116cb7b314be34112f060873040205b2c51607a7",
-        "vendored_sha256": "4c420adc864c2d1261ba887ffc144a6038c89238f14023adf725c21baa3a31d6",
-        "adaptation": "namespace; remove optional API tracing decorators; local maintenance references",
-        "initial_vendored_sha256": "c58477bbd4072ed093095228ab00abcad47216a98dc26116f9fb7585391740f1"
-      },
-      "pcie_comm/tactics_blocklist.py": {
-        "source": "flashinfer/tactics_blocklist.py",
-        "source_sha256": "6f652b3d93a8311fa09392e4ccf24af0cbdd5bab57f1fdba8fb4fc1d6eb7e3b0",
-        "vendored_sha256": "7075ebfb8672f0fdcc63066e6c9fab3e057635fba925c92b2c4d4b912a736342",
-        "adaptation": "namespace; remove optional API tracing decorators; local maintenance references",
-        "initial_vendored_sha256": "8e15c280f6b4a732de535457387a77ac49a97dd67c2e4568951afdaf55fc9a62"
       },
       "pcie_comm/comm/runtime/ipc.py": {
         "relocated_from": "pcie_comm/comm/cuda_ipc.py",

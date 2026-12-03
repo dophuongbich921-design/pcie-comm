@@ -118,7 +118,7 @@ The copy engine transfers a fixed prefix. On a separate stream a GPU kernel copi
 | **ReduceScatter** | `pcie_comm/comm/pcie_ipc_rs.py` | `pcie_comm/include/pcie_comm/comm/pcie_ipc_reduce_scatter.cuh`, `pcie_comm/csrc/pcie_ipc_reduce_scatter.cu` |
 | **Copy Engine / Memop** | AR/AG workspaces & policies | `pcie_comm/include/pcie_comm/comm/pcie_ipc_ce_*.cuh` |
 | **Runtime (IPC/Topology)** | `pcie_comm/comm/runtime/{ipc,lifecycle,topology,constants}.py` | `pcie_ipc_common.cuh` |
-| **1D Envelope Autotuner** | `pcie_comm/comm/tuning/`, `pcie_comm/comm/*policy.py`, `pcie_comm/autotuner/` | `pcie_comm/csrc/timing.cu` |
+| **1D Envelope Autotuner** | `pcie_comm/comm/tuning/`, `pcie_comm/comm/*policy.py` | `pcie_comm/csrc/timing.cu` |
 | **JIT & DeepJIT Cache** | `pcie_comm/jit/{comm,core}.py` | `csrc/deepjit_cache.cpp`, `pcie_comm/csrc/tvm_ffi_utils.h` |
 
 ---

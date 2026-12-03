@@ -115,10 +115,8 @@ def main():
             "adaptation": kind,
         }
 
-    files = list((src / "flashinfer/autotuner").glob("*.py"))
-    files += list((src / "flashinfer/comm").glob("pcie_ipc*.py"))
+    files = list((src / "flashinfer/comm").glob("pcie_ipc*.py"))
     files += list((src / "flashinfer/comm/pcie_ipc_collectives").glob("*.py"))
-    files += [src / "flashinfer" / n for n in ["autotune_cache.py", "tactics_blocklist.py"]]
     files += [src / "flashinfer/comm/cuda_ipc.py"]
     for path in files:
         rel = path.relative_to(src)
