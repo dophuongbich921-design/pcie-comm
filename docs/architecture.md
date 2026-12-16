@@ -21,10 +21,13 @@
 | `9` | `LOSSLESS_CODEC` | **TP2 / TP4 / TP8**: On-the-fly bit-exact exponent compression + CE pipeline | Pieces / reduction grid |
 | `10`, `11` | `LOSSLESS_ISLAND`, `LOSSLESS_ISLAND_STAGGERED` | TP8 BF16 4+4, local reduce-scatter, owner exchange, encoded quarter forwarding | Pieces / reduction grid |
 | `12` | `LOSSLESS_ISLAND_3BIT` | TP8 BF16 4+4, same reduction tree with a 3-bit exponent code | Pieces / reduction grid |
+| `13` | `LOSSLESS_PUSH` | TP4 or ordered TP8, BF16 ≥256 KiB, tiled SM exchange | Launch grid / CTA size |
+
+TP4 `STAGED` and TP8 `UNSTAGED` distribute 512-byte stripes cyclically among four owners at and above 512 KiB. Smaller inputs keep contiguous ownership. The tuning envelope chooses among eligible algorithms, not fixed size bands.
 
 ### AllGather & ReduceScatter Candidates
 
-- **AllGather (`PcieIpcAllGatherWorkspace`)**: `FLAT_PUSH`, `RECURSIVE_DOUBLING`, `COPY_ENGINE` (supports BF16, FP16, FP32). Raw CE on TP2/TP4 publishes one shard per rank and pulls peer shards directly into the output. TP8 uses the three-stage CE exchange.
+- **AllGather (`PcieIpcAllGatherWorkspace`)**: raw `FLAT_PUSH` (TP4/8), `ISLAND_PUSH` (ID 9, ordered TP8), `RECURSIVE_DOUBLING` and `COPY_ENGINE` support BF16, FP16 and FP32. Raw CE on TP2/TP4 publishes one shard per rank and pulls peer shards directly into the output. TP8 uses the three-stage CE exchange. `LOSSLESS_PUSH` (ID 10) is BF16-only on TP4 and ordered TP8.
 - **ReduceScatter (`PcieIpcReduceScatterWorkspace`)**: `FLAT_CYCLIC`, `FLAT_ONE_PACK`, `TOPOLOGY_CYCLIC`, `TOPOLOGY_ONE_PACK` (supports BF16, FP16, FP32).
 
 ---
@@ -38,6 +41,20 @@ TP8 uses CUDA IPC and PCIe peer access for its cross-island transports. When upg
 - During CUDA Graph replay, the copy stream writes a flag in peer GPU memory after each payload. The caller stream waits for and clears its local flag before consuming the piece.
 - Writes reduced pieces directly into the user's PyTorch output tensor without a trailing full-tensor copy, requiring no pre-registered outputs, CPU proxy threads, or driver changes.
 - Enabled by default on TP4 (`enable_pipeline=True`).
+
+### SM tile push for inference
+
+`LOSSLESS_PUSH` reuses the double-buffered SM staging area. Each warp moves 32 aligned 16-byte packs (256 BF16 values). A compact tile sends three 128-byte planes rather than four. The sign and mantissa are unchanged. Input magnitudes use BF16 bit codes `0x3900..0x40ff`. Partial and final sums use `0x3981..0x417f` plus a dedicated signed-zero code. A warp votes before encoding: one outlier, a nonfinite value or a collision with the reserved first word forces the **entire tile** to travel raw. The raw marker is `0xffffffff`; the displaced word lives in the destination's unused self slot, partitioned by source. Incomplete warps use the original 16-byte packs without a marker. The marker describes data, not readiness: CTA barriers publish with system-scope release/acquire, with 128-byte spacing between peer phase records.
+
+| Stage | TP4 | Ordered TP8, ranks 0–3 and 4–7 |
+| --- | --- | --- |
+| AllGather push | Send one local shard to three peers | Also send once to the paired rank `rank ^ 4` |
+| AllGather relay | None | Forward the paired shard within the island without re-encoding |
+| AllReduce scatter | Each rank sends three quarters to their owners | Same per island, with matching quarters on paired owners |
+| AllReduce SUM | Add in local rank order | Add within each island, exchange partial sums with `rank ^ 4`, then add the two sums |
+| AllReduce broadcast | Each owner sends its quarter to its three peers | Same within each island |
+
+TP8 AllReduce interleaves up to six waves. Phase `p` scatters wave `p`, reduces and exchanges `p−1`, and broadcasts `p−2` when present. Waves advance by whole grid strides so a producer, its barrier, and its final reader always have the same CTA index, even for an uneven last quarter. The first and last phases only synchronize island peers; middle phases include each paired owner. TP4 has no cross-island leg. AllGather reads the result in source-rank order. AllReduce preserves the chosen BF16 addition tree, not bitwise equality with another tree.
 
 ### Compressed AllGather
 
@@ -114,6 +131,7 @@ The copy engine transfers a fixed prefix. On a separate stream a GPU kernel copi
 | **AllReduce** | `pcie_comm/comm/pcie_ipc_ar.py` | `pcie_comm/include/pcie_comm/comm/pcie_ipc_all_reduce.cuh`, `pcie_comm/csrc/pcie_ipc_all_reduce.cu` |
 | **TP4 Butterfly** | `pcie_comm/comm/pcie_ipc_pipeline.py` | `pcie_comm/csrc/pcie_ipc_pipeline.cu` |
 | **Lossless Codec** | `pcie_comm/comm/pcie_ipc_lossless.py` | `pcie_comm/csrc/pcie_ipc_lossless_ce.cu`, `pcie_ipc_lossless_{codec,pooled}.cuh` |
+| **SM tile transport** | AllReduce and AllGather workspace policies | `pcie_comm/include/pcie_comm/comm/pcie_ipc_lossless_push.cuh` |
 | **AllGather** | `pcie_comm/comm/pcie_ipc_ag.py` | `pcie_comm/include/pcie_comm/comm/pcie_ipc_all_gather.cuh`, `pcie_comm/csrc/pcie_ipc_all_gather.cu` |
 | **ReduceScatter** | `pcie_comm/comm/pcie_ipc_rs.py` | `pcie_comm/include/pcie_comm/comm/pcie_ipc_reduce_scatter.cuh`, `pcie_comm/csrc/pcie_ipc_reduce_scatter.cu` |
 | **Copy Engine / Memop** | AR/AG workspaces & policies | `pcie_comm/include/pcie_comm/comm/pcie_ipc_ce_*.cuh` |

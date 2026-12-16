@@ -1,5 +1,7 @@
 # Performance chart methodology
 
+For the **2026-12-13 TP4/TP8 inference sweep**, see [tuned AllReduce and AllGather vs NCCL](inference_push.md). That report uses **full output bytes** for AllGather, unlike the older charts below.
+
 The README charts use NVIDIA L40S GPUs connected by PCIe Gen4 x16, with four GPUs per NUMA island. TP2 and TP4 run within one island. TP8 spans both. Measurements used PyTorch 2.13.0+cu129 and NCCL 2.29.7. Each rank generated an independent BF16 input using `torch.randn` with seed `1234 + rank`. Payload sizes refer to the input on each GPU. For AllGather, each rank receives an output of that size multiplied by the number of ranks.
 
 ## Timing and verification

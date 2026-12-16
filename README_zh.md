@@ -30,6 +30,8 @@
 
 ## 性能
 
+[TP4 / TP8 推理实测](docs/benchmarks/inference_push.md) 同时对比默认 NCCL 和调优后的旧版，分别报告 CUDA Graph 重放与单次 eager 延迟。该报告里的 AllGather 字节数指每卡的完整输出，不是单卡输入分片。
+
 NVIDIA L40S · PCIe Gen4 x16 · BF16 · CUDA Graph 重放。[测试方法](docs/benchmarks/README.md)
 
 ![TP4 各算法的 AllReduce 延迟曲线、实测下包络与 NCCL 对照](docs/benchmarks/ar_crossover_tp4.svg)
@@ -55,7 +57,7 @@ NVIDIA L40S · PCIe Gen4 x16 · BF16 · CUDA Graph 重放。[测试方法](docs/
 ### 环境要求
 
 - Linux，单机 2 / 4 / 8 张支持 CUDA IPC / P2P 的 NVIDIA GPU
-- Python 3.10+、CUDA 版 PyTorch 2.5+、CUDA Toolkit 12.x（`nvcc`）、支持 C++20 的编译器（如 GCC 13+）
+- Python 3.10+、CUDA 版 PyTorch 2.5+、`apache-tvm-ffi>=0.1.11,<0.2`、CUDA Toolkit 12.x（`nvcc`）、支持 C++20 `<format>` 的编译器（如 GCC 13+）
 
 ### 安装
 
@@ -109,7 +111,9 @@ dist.destroy_process_group()
 
 AllReduce 调优默认在每卡输入达到 64 MiB 或 batch 超过 512 时使用 Eager 测速，并计入 CPU 发射开销。其他尺寸使用 CUDA Graph 重放测速。可用 `ws.tune([4096], cudagraph_max_batch=256)` 匹配部署阈值，设为 0 则全部使用 Eager。所有 rank 需传入相同阈值。
 
-在 TP2、TP4、TP8 上，普通 BF16 `ag.all_gather(x)` 按本地分片大小选用调优结果。没有匹配的调优缓存时使用原始传输。各压缩算法共用一块额外暂存区，每个 rank 占用 `world_size × max_numel × 2` 字节加 32 KiB。构造时传入 `enable_codec=False` 可仅保留原始传输。FP16 和 FP32 使用原始传输。如需直接使用压缩递归倍增并节省 TP4、TP8 的暂存空间，可使用 `LosslessAllGatherWorkspace(group, max_numel)`。
+在 TP2、TP4、TP8 上，BF16 `ag.all_gather(x)` 按本地分片大小选用调优结果。没有匹配的调优缓存时使用原始传输。各 CE 压缩算法共用一块额外暂存区，每个 rank 占用 `world_size × max_numel × 2` 字节加 32 KiB。FP16 和 FP32 使用原始传输。如需直接使用压缩递归倍增并节省 TP4、TP8 的暂存空间，可使用 `LosslessAllGatherWorkspace(group, max_numel)`。
+
+**升级后请重新调优。** TP4 和按 4+4 排列的 TP8 可为 BF16 AllReduce、AllGather 选择 `LOSSLESS_PUSH`，`blocks` 和 `threads` 仍表示 CUDA 启动网格。无损指传输逐位还原，不保证不同 SUM 加法顺序的舍入结果相同。TP8 AllGather 还支持原始传输 `FLAT_PUSH`，有序 4+4 可用 `ISLAND_PUSH`。传入 `enable_codec=False` 可关闭压缩传输。构造 AllGather 时可按推理方式指定 `tune_mode="graph"` 或 `"eager"`。捕获前在所有 rank 调用 `prepare()`，复用对齐且与输入不重叠的 `out=` 缓冲区。详见[调优指南](docs/tuning.md)。
 
 ### 2. 大张量无损传输 AllReduce（CUDA Graph）
 
@@ -137,7 +141,11 @@ dist.barrier()
 ws.destroy()
 ```
 
-### 3. 一键对比评测（pcie-comm vs NCCL）
+### 3. vLLM 集成（预设档位与 Eager / CUDA Graph 分界）
+
+使用 `pcie_comm.integrations.vllm.VllmPcieIpcAllReduce` 可将**工作区最大 token 数**（`PCIE_COMM_VLLM_MAX_TOKENS`，自动合并默认预设档位 `(128, 256, 512, 1024, 2048, 4096, 8192, 16384)` 与精确上限值，如 `8196`）和 **Eager / CUDA Graph 分界 token**（`PCIE_COMM_VLLM_CUDAGRAPH_MAX_BATCH`，默认取 `max(capture_sizes)`，如 `512`）解耦。完整接入代码、回退规则与 4× L40S 实测数据见 [docs/vllm_integration_zh.md](docs/vllm_integration_zh.md)。
+
+### 4. 一键对比评测（pcie-comm vs NCCL）
 
 ```bash
 torchrun --standalone --nproc_per_node=4 benchmarks/bench_collectives.py \
@@ -169,8 +177,9 @@ torchrun --standalone --nproc_per_node=4 benchmarks/bench_collectives.py \
 
 | 文档 | 内容说明 |
 | --- | --- |
-| [docs/architecture.md](docs/architecture.md) | 算子候选矩阵（`v0`–`v12`）、TP4 CE 蝶形、TP8 AllGather、无损 Codec 编码格式、DeepJIT 缓存边界与上游溯源 |
+| [docs/architecture.md](docs/architecture.md) | 算子候选矩阵（`v0`–`v13`）、TP4 CE 蝶形、TP8 AllGather、无损 Codec 编码格式、DeepJIT 缓存边界与上游溯源 |
 | [docs/tuning.md](docs/tuning.md) | 1D 有效载荷下包络调优器、缓存键设计、TP8 rank 排布、多卡回归验证与代码格式化 |
+| [docs/vllm_integration_zh.md](docs/vllm_integration_zh.md) | 独立 vLLM 适配器（`VllmPcieIpcAllReduce`）、预设档位与精确上限合并、Eager / CUDA Graph 分界 token 配置与实测数据 |
 | [docs/benchmarks/README.md](docs/benchmarks/README.md) | AllReduce 与 AllGather 图表的硬件配置、计时方法、正确性校验和读图说明 |
 | [benchmarks/README.md](benchmarks/README.md) | 一键评测脚本 `bench_collectives.py` 参数说明与复现命令 |
 

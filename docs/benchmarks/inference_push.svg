@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="456" viewBox="0 0 1100 456" role="img" aria-labelledby="title desc">
+<title id="title">BF16 inference collective speedup over NCCL</title>
+<desc id="desc">L40S PCIe. All 40 graph measurements exceed 1.30 times NCCL. All 16 eager measurements exceed parity. The panels use different scales.</desc>
+<rect width="1100" height="456" fill="#fafbfc" rx="10"/>
+<g font-family="system-ui, sans-serif" fill="#193040" font-size="14">
+<text x="28.0" y="33.0" text-anchor="start" font-size="20" font-weight="650">Speedup over NCCL</text>
+<line x1="308.0" y1="27.0" x2="332.0" y2="27.0" stroke="#0756b7" stroke-width="3"/>
+<text x="338.0" y="32.0" text-anchor="start" >TP4 AllReduce</text>
+<line x1="479.0" y1="27.0" x2="503.0" y2="27.0" stroke="#007a65" stroke-width="3" stroke-dasharray="5 3"/>
+<text x="509.0" y="32.0" text-anchor="start" >TP4 AllGather</text>
+<line x1="650.0" y1="27.0" x2="674.0" y2="27.0" stroke="#8345b0" stroke-width="3"/>
+<text x="680.0" y="32.0" text-anchor="start" >TP8 AllReduce</text>
+<line x1="821.0" y1="27.0" x2="845.0" y2="27.0" stroke="#ba5211" stroke-width="3" stroke-dasharray="5 3"/>
+<text x="851.0" y="32.0" text-anchor="start" >TP8 AllGather</text>
+<text x="87.0" y="78.0" text-anchor="start" font-size="17" font-weight="600">CUDA Graph replay · log scale</text>
+<line x1="87.0" y1="349.0" x2="640.0" y2="349.0" stroke="#d9e0e6" />
+<text x="75.0" y="354.0" text-anchor="end" >1×</text>
+<line x1="87.0" y1="319.6" x2="640.0" y2="319.6" stroke="#536472" stroke-dasharray="4 4"/>
+<text x="75.0" y="324.6" text-anchor="end" font-weight="600">1.30×</text>
+<line x1="87.0" y1="271.4" x2="640.0" y2="271.4" stroke="#d9e0e6" />
+<text x="75.0" y="276.4" text-anchor="end" >2×</text>
+<line x1="87.0" y1="226.0" x2="640.0" y2="226.0" stroke="#d9e0e6" />
+<text x="75.0" y="231.0" text-anchor="end" >3×</text>
+<line x1="87.0" y1="193.8" x2="640.0" y2="193.8" stroke="#d9e0e6" />
+<text x="75.0" y="198.8" text-anchor="end" >4×</text>
+<line x1="87.0" y1="148.4" x2="640.0" y2="148.4" stroke="#d9e0e6" />
+<text x="75.0" y="153.4" text-anchor="end" >6×</text>
+<line x1="87.0" y1="116.2" x2="640.0" y2="116.2" stroke="#d9e0e6" />
+<text x="75.0" y="121.2" text-anchor="end" >8×</text>
+<text x="87.0" y="375.0" text-anchor="middle" >8K</text>
+<text x="148.4" y="375.0" text-anchor="middle" >16K</text>
+<text x="209.9" y="375.0" text-anchor="middle" >32K</text>
+<text x="271.3" y="375.0" text-anchor="middle" >64K</text>
+<text x="332.8" y="375.0" text-anchor="middle" >128K</text>
+<text x="394.2" y="375.0" text-anchor="middle" >256K</text>
+<text x="455.7" y="375.0" text-anchor="middle" >512K</text>
+<text x="517.1" y="375.0" text-anchor="middle" >1M</text>
+<text x="578.6" y="375.0" text-anchor="middle" >2M</text>
+<text x="640.0" y="375.0" text-anchor="middle" >4M</text>
+<polyline points="87.00,249.25 148.44,249.56 209.89,253.34 271.33,247.28 332.78,251.88 394.22,254.81 455.67,264.12 517.11,293.59 578.56,306.31 640.00,318.18" stroke="#0756b7" stroke-width="2.6" fill="none" />
+<circle cx="87.00" cy="249.25" r="4.3" fill="#0756b7" stroke="white" stroke-width="1.2"><title>TP4 AllReduce, 8 KiB: 2.437×</title></circle>
+<circle cx="148.44" cy="249.56" r="4.3" fill="#0756b7" stroke="white" stroke-width="1.2"><title>TP4 AllReduce, 16 KiB: 2.431×</title></circle>
+<circle cx="209.89" cy="253.34" r="4.3" fill="#0756b7" stroke="white" stroke-width="1.2"><title>TP4 AllReduce, 32 KiB: 2.350×</title></circle>
+<circle cx="271.33" cy="247.28" r="4.3" fill="#0756b7" stroke="white" stroke-width="1.2"><title>TP4 AllReduce, 64 KiB: 2.481×</title></circle>
+<circle cx="332.78" cy="251.88" r="4.3" fill="#0756b7" stroke="white" stroke-width="1.2"><title>TP4 AllReduce, 128 KiB: 2.381×</title></circle>
+<circle cx="394.22" cy="254.81" r="4.3" fill="#0756b7" stroke="white" stroke-width="1.2"><title>TP4 AllReduce, 256 KiB: 2.319×</title></circle>
+<circle cx="455.67" cy="264.12" r="4.3" fill="#0756b7" stroke="white" stroke-width="1.2"><title>TP4 AllReduce, 512 KiB: 2.134×</title></circle>
+<circle cx="517.11" cy="293.59" r="4.3" fill="#0756b7" stroke="white" stroke-width="1.2"><title>TP4 AllReduce, 1 MiB: 1.640×</title></circle>
+<circle cx="578.56" cy="306.31" r="4.3" fill="#0756b7" stroke="white" stroke-width="1.2"><title>TP4 AllReduce, 2 MiB: 1.464×</title></circle>
+<circle cx="640.00" cy="318.18" r="4.3" fill="#0756b7" stroke="white" stroke-width="1.2"><title>TP4 AllReduce, 4 MiB: 1.317×</title></circle>
+<polyline points="87.00,306.01 148.44,299.03 209.89,300.14 271.33,300.05 332.78,288.90 394.22,271.40 455.67,253.00 517.11,277.41 578.56,296.67 640.00,312.74" stroke="#007a65" stroke-width="2.6" fill="none" stroke-dasharray="6 4"/>
+<circle cx="87.00" cy="306.01" r="4.3" fill="#007a65" stroke="white" stroke-width="1.2"><title>TP4 AllGather, 8 KiB: 1.468×</title></circle>
+<circle cx="148.44" cy="299.03" r="4.3" fill="#007a65" stroke="white" stroke-width="1.2"><title>TP4 AllGather, 16 KiB: 1.563×</title></circle>
+<circle cx="209.89" cy="300.14" r="4.3" fill="#007a65" stroke="white" stroke-width="1.2"><title>TP4 AllGather, 32 KiB: 1.547×</title></circle>
+<circle cx="271.33" cy="300.05" r="4.3" fill="#007a65" stroke="white" stroke-width="1.2"><title>TP4 AllGather, 64 KiB: 1.548×</title></circle>
+<circle cx="332.78" cy="288.90" r="4.3" fill="#007a65" stroke="white" stroke-width="1.2"><title>TP4 AllGather, 128 KiB: 1.711×</title></circle>
+<circle cx="394.22" cy="271.40" r="4.3" fill="#007a65" stroke="white" stroke-width="1.2"><title>TP4 AllGather, 256 KiB: 2.000×</title></circle>
+<circle cx="455.67" cy="253.00" r="4.3" fill="#007a65" stroke="white" stroke-width="1.2"><title>TP4 AllGather, 512 KiB: 2.357×</title></circle>
+<circle cx="517.11" cy="277.41" r="4.3" fill="#007a65" stroke="white" stroke-width="1.2"><title>TP4 AllGather, 1 MiB: 1.895×</title></circle>
+<circle cx="578.56" cy="296.67" r="4.3" fill="#007a65" stroke="white" stroke-width="1.2"><title>TP4 AllGather, 2 MiB: 1.596×</title></circle>
+<circle cx="640.00" cy="312.74" r="4.3" fill="#007a65" stroke="white" stroke-width="1.2"><title>TP4 AllGather, 4 MiB: 1.382×</title></circle>
+<polyline points="87.00,125.20 148.44,124.44 209.89,135.94 271.33,150.13 332.78,108.67 394.22,146.03 455.67,180.75 517.11,185.03 578.56,275.19 640.00,317.19" stroke="#8345b0" stroke-width="2.6" fill="none" />
+<circle cx="87.00" cy="125.20" r="4.3" fill="#8345b0" stroke="white" stroke-width="1.2"><title>TP8 AllReduce, 8 KiB: 7.381×</title></circle>
+<circle cx="148.44" cy="124.44" r="4.3" fill="#8345b0" stroke="white" stroke-width="1.2"><title>TP8 AllReduce, 16 KiB: 7.432×</title></circle>
+<circle cx="209.89" cy="135.94" r="4.3" fill="#8345b0" stroke="white" stroke-width="1.2"><title>TP8 AllReduce, 32 KiB: 6.706×</title></circle>
+<circle cx="271.33" cy="150.13" r="4.3" fill="#8345b0" stroke="white" stroke-width="1.2"><title>TP8 AllReduce, 64 KiB: 5.908×</title></circle>
+<circle cx="332.78" cy="108.67" r="4.3" fill="#8345b0" stroke="white" stroke-width="1.2"><title>TP8 AllReduce, 128 KiB: 8.556×</title></circle>
+<circle cx="394.22" cy="146.03" r="4.3" fill="#8345b0" stroke="white" stroke-width="1.2"><title>TP8 AllReduce, 256 KiB: 6.128×</title></circle>
+<circle cx="455.67" cy="180.75" r="4.3" fill="#8345b0" stroke="white" stroke-width="1.2"><title>TP8 AllReduce, 512 KiB: 4.494×</title></circle>
+<circle cx="517.11" cy="185.03" r="4.3" fill="#8345b0" stroke="white" stroke-width="1.2"><title>TP8 AllReduce, 1 MiB: 4.326×</title></circle>
+<circle cx="578.56" cy="275.19" r="4.3" fill="#8345b0" stroke="white" stroke-width="1.2"><title>TP8 AllReduce, 2 MiB: 1.933×</title></circle>
+<circle cx="640.00" cy="317.19" r="4.3" fill="#8345b0" stroke="white" stroke-width="1.2"><title>TP8 AllReduce, 4 MiB: 1.329×</title></circle>
+<polyline points="87.00,221.63 148.44,224.95 209.89,233.72 271.33,244.84 332.78,207.11 394.22,214.89 455.67,205.29 517.11,192.59 578.56,263.71 640.00,302.24" stroke="#ba5211" stroke-width="2.6" fill="none" stroke-dasharray="6 4"/>
+<circle cx="87.00" cy="221.63" r="4.3" fill="#ba5211" stroke="white" stroke-width="1.2"><title>TP8 AllGather, 8 KiB: 3.119×</title></circle>
+<circle cx="148.44" cy="224.95" r="4.3" fill="#ba5211" stroke="white" stroke-width="1.2"><title>TP8 AllGather, 16 KiB: 3.028×</title></circle>
+<circle cx="209.89" cy="233.72" r="4.3" fill="#ba5211" stroke="white" stroke-width="1.2"><title>TP8 AllGather, 32 KiB: 2.800×</title></circle>
+<circle cx="271.33" cy="244.84" r="4.3" fill="#ba5211" stroke="white" stroke-width="1.2"><title>TP8 AllGather, 64 KiB: 2.535×</title></circle>
+<circle cx="332.78" cy="207.11" r="4.3" fill="#ba5211" stroke="white" stroke-width="1.2"><title>TP8 AllGather, 128 KiB: 3.552×</title></circle>
+<circle cx="394.22" cy="214.89" r="4.3" fill="#ba5211" stroke="white" stroke-width="1.2"><title>TP8 AllGather, 256 KiB: 3.313×</title></circle>
+<circle cx="455.67" cy="205.29" r="4.3" fill="#ba5211" stroke="white" stroke-width="1.2"><title>TP8 AllGather, 512 KiB: 3.610×</title></circle>
+<circle cx="517.11" cy="192.59" r="4.3" fill="#ba5211" stroke="white" stroke-width="1.2"><title>TP8 AllGather, 1 MiB: 4.043×</title></circle>
+<circle cx="578.56" cy="263.71" r="4.3" fill="#ba5211" stroke="white" stroke-width="1.2"><title>TP8 AllGather, 2 MiB: 2.142×</title></circle>
+<circle cx="640.00" cy="302.24" r="4.3" fill="#ba5211" stroke="white" stroke-width="1.2"><title>TP8 AllGather, 4 MiB: 1.518×</title></circle>
+<text x="764.0" y="78.0" text-anchor="start" font-size="17" font-weight="600">Eager · linear scale</text>
+<line x1="764.0" y1="349.0" x2="1050.0" y2="349.0" stroke="#d9e0e6" />
+<text x="752.0" y="354.0" text-anchor="end" >1×</text>
+<line x1="764.0" y1="287.5" x2="1050.0" y2="287.5" stroke="#d9e0e6" />
+<text x="752.0" y="292.5" text-anchor="end" >1.1×</text>
+<line x1="764.0" y1="226.0" x2="1050.0" y2="226.0" stroke="#d9e0e6" />
+<text x="752.0" y="231.0" text-anchor="end" >1.2×</text>
+<line x1="764.0" y1="164.5" x2="1050.0" y2="164.5" stroke="#536472" stroke-dasharray="4 4"/>
+<text x="752.0" y="169.5" text-anchor="end" font-weight="600">1.30×</text>
+<line x1="764.0" y1="103.0" x2="1050.0" y2="103.0" stroke="#d9e0e6" />
+<text x="752.0" y="108.0" text-anchor="end" >1.4×</text>
+<text x="764.0" y="375.0" text-anchor="middle" >8M</text>
+<text x="859.3" y="375.0" text-anchor="middle" >16M</text>
+<text x="954.7" y="375.0" text-anchor="middle" >32M</text>
+<text x="1050.0" y="375.0" text-anchor="middle" >64M</text>
+<polyline points="764.00,178.63 859.33,143.60 954.67,165.57 1050.00,161.53" stroke="#0756b7" stroke-width="2.6" fill="none" />
+<circle cx="764.00" cy="178.63" r="4.3" fill="#0756b7" stroke="white" stroke-width="1.2"><title>TP4 AllReduce, 8 MiB: 1.277×</title></circle>
+<circle cx="859.33" cy="143.60" r="4.3" fill="#0756b7" stroke="white" stroke-width="1.2"><title>TP4 AllReduce, 16 MiB: 1.334×</title></circle>
+<circle cx="954.67" cy="165.57" r="4.3" fill="#0756b7" stroke="white" stroke-width="1.2"><title>TP4 AllReduce, 32 MiB: 1.298×</title></circle>
+<circle cx="1050.00" cy="161.53" r="4.3" fill="#0756b7" stroke="white" stroke-width="1.2"><title>TP4 AllReduce, 64 MiB: 1.305×</title></circle>
+<polyline points="764.00,167.66 859.33,159.78 954.67,135.86 1050.00,133.41" stroke="#007a65" stroke-width="2.6" fill="none" stroke-dasharray="6 4"/>
+<circle cx="764.00" cy="167.66" r="4.3" fill="#007a65" stroke="white" stroke-width="1.2"><title>TP4 AllGather, 8 MiB: 1.295×</title></circle>
+<circle cx="859.33" cy="159.78" r="4.3" fill="#007a65" stroke="white" stroke-width="1.2"><title>TP4 AllGather, 16 MiB: 1.308×</title></circle>
+<circle cx="954.67" cy="135.86" r="4.3" fill="#007a65" stroke="white" stroke-width="1.2"><title>TP4 AllGather, 32 MiB: 1.347×</title></circle>
+<circle cx="1050.00" cy="133.41" r="4.3" fill="#007a65" stroke="white" stroke-width="1.2"><title>TP4 AllGather, 64 MiB: 1.351×</title></circle>
+<polyline points="764.00,300.70 859.33,273.95 954.67,247.80 1050.00,238.62" stroke="#8345b0" stroke-width="2.6" fill="none" />
+<circle cx="764.00" cy="300.70" r="4.3" fill="#8345b0" stroke="white" stroke-width="1.2"><title>TP8 AllReduce, 8 MiB: 1.079×</title></circle>
+<circle cx="859.33" cy="273.95" r="4.3" fill="#8345b0" stroke="white" stroke-width="1.2"><title>TP8 AllReduce, 16 MiB: 1.122×</title></circle>
+<circle cx="954.67" cy="247.80" r="4.3" fill="#8345b0" stroke="white" stroke-width="1.2"><title>TP8 AllReduce, 32 MiB: 1.165×</title></circle>
+<circle cx="1050.00" cy="238.62" r="4.3" fill="#8345b0" stroke="white" stroke-width="1.2"><title>TP8 AllReduce, 64 MiB: 1.179×</title></circle>
+<polyline points="764.00,195.79 859.33,225.01 954.67,227.26 1050.00,187.50" stroke="#ba5211" stroke-width="2.6" fill="none" stroke-dasharray="6 4"/>
+<circle cx="764.00" cy="195.79" r="4.3" fill="#ba5211" stroke="white" stroke-width="1.2"><title>TP8 AllGather, 8 MiB: 1.249×</title></circle>
+<circle cx="859.33" cy="225.01" r="4.3" fill="#ba5211" stroke="white" stroke-width="1.2"><title>TP8 AllGather, 16 MiB: 1.202×</title></circle>
+<circle cx="954.67" cy="227.26" r="4.3" fill="#ba5211" stroke="white" stroke-width="1.2"><title>TP8 AllGather, 32 MiB: 1.198×</title></circle>
+<circle cx="1050.00" cy="187.50" r="4.3" fill="#ba5211" stroke="white" stroke-width="1.2"><title>TP8 AllGather, 64 MiB: 1.263×</title></circle>
+<text x="28.0" y="415.0" text-anchor="start" >K = KiB, M = MiB   ·   AllReduce input / AllGather full output per rank   ·   Dashed horizontal line: 1.30× target</text>
+<text x="28.0" y="439.0" text-anchor="start" fill="#506371">8 NVIDIA L40S · PCIe 4+4 · BF16 randn · NCCL 2.29.7 · CUDA 12.9 · Median of three warm rounds</text>
+</g>
+</svg>

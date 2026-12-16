@@ -30,6 +30,8 @@
 
 ## Performance
 
+[TP4/TP8 inference benchmark](docs/benchmarks/inference_push.md) compares the tuned workspace with default NCCL and the earlier tuned dispatcher. It reports CUDA Graph replay and single-call eager latency separately. AllGather sizes in that report refer to the full output, not one input shard.
+
 NVIDIA L40S · PCIe Gen4 x16 · BF16 · CUDA Graph replay. [Benchmark methodology](docs/benchmarks/README.md)
 
 ![TP4 AllReduce latency by algorithm, with the measured lower envelope and NCCL](docs/benchmarks/ar_crossover_tp4.svg)
@@ -55,7 +57,7 @@ NVIDIA L40S · PCIe Gen4 x16 · BF16 · CUDA Graph replay. [Benchmark methodolog
 ### Requirements
 
 - Linux with 2, 4, or 8 PCIe-connected NVIDIA GPUs supporting CUDA IPC / P2P
-- Python 3.10+, PyTorch 2.5+ (CUDA build), CUDA Toolkit 12.x (`nvcc`), C++20 compiler (e.g., GCC 13+)
+- Python 3.10+, PyTorch 2.5+ (CUDA build), `apache-tvm-ffi>=0.1.11,<0.2`, CUDA Toolkit 12.x (`nvcc`), C++20 compiler with `<format>` (e.g., GCC 13+)
 
 ### Installation
 
@@ -110,7 +112,9 @@ dist.destroy_process_group()
 
 By default, AllReduce tuning measures eager launches for payloads of at least 64 MiB per rank or batches above 512. Smaller requests use CUDA Graph replay measurements. Set the serving threshold with `ws.tune([4096], cudagraph_max_batch=256)`, or use zero for eager-only measurements. All ranks must pass the same threshold.
 
-On TP2, TP4 and TP8, ordinary BF16 `ag.all_gather(x)` uses the measured winner for the local shard size, or a raw seed without a matching tuning cache. The compressed schedules share one extra allocation per rank of `world_size × max_numel × 2` bytes plus 32 KiB. Pass `enable_codec=False` to keep only raw candidates. FP16 and FP32 use raw transport. To use compressed recursive doubling directly with its smaller TP4/TP8 workspace, use `LosslessAllGatherWorkspace(group, max_numel)`.
+On TP2, TP4 and TP8, BF16 `ag.all_gather(x)` uses the measured winner for the local shard size, or a raw seed without a matching tuning cache. The compressed CE schedules share one extra allocation per rank of `world_size × max_numel × 2` bytes plus 32 KiB. FP16 and FP32 use raw transport. To use compressed recursive doubling directly with its smaller TP4/TP8 workspace, use `LosslessAllGatherWorkspace(group, max_numel)`.
+
+**Retune after upgrading.** On TP4 and ordered TP8 (4+4), BF16 AllReduce and AllGather can select `LOSSLESS_PUSH` with the usual `blocks` and `threads` grid settings. It preserves transport bits, not the rounding order of other SUM algorithms. AllGather also supports raw `FLAT_PUSH` on TP8 and `ISLAND_PUSH` on ordered TP8. `enable_codec=False` excludes compressed transports. Use `tune_mode="graph"` or `"eager"` on the AllGather constructor to match serving. Call `prepare()` before capture and reuse aligned, non-overlapping `out=` buffers. [Tuning guide](docs/tuning.md)
 
 ### 2. Large-Tensor Lossless AllReduce (CUDA Graph)
 
@@ -138,7 +142,11 @@ dist.barrier()
 ws.destroy()
 ```
 
-### 3. One-Click Benchmark vs NCCL
+### 3. vLLM Integration (Preset Tiers & Graph/Eager Split)
+
+Use `pcie_comm.integrations.vllm.VllmPcieIpcAllReduce` to keep **workspace capacity** (`PCIE_COMM_VLLM_MAX_TOKENS`, e.g. `8196` with preset tiers `(128, 256, 512, 1024, 2048, 4096, 8192, 16384)` plus the exact value) decoupled from the **CUDA Graph / Eager boundary** (`PCIE_COMM_VLLM_CUDAGRAPH_MAX_BATCH`, defaulting to `max(capture_sizes)`, e.g. `512`). See [docs/vllm_integration.md](docs/vllm_integration.md) for full wiring, fallback rules, and 4× L40S serving benchmarks.
+
+### 4. One-Click Benchmark vs NCCL
 
 ```bash
 torchrun --standalone --nproc_per_node=4 benchmarks/bench_collectives.py \
@@ -152,8 +160,9 @@ torchrun --standalone --nproc_per_node=4 benchmarks/bench_collectives.py \
 
 | Guide | Description |
 | --- | --- |
-| [docs/architecture.md](docs/architecture.md) | Operator matrix (`v0`–`v12`), TP4 CE Butterfly, TP8 AllGather, Lossless Codec wire format, DeepJIT cache internals, and upstream provenance |
+| [docs/architecture.md](docs/architecture.md) | Operator matrix (`v0`–`v13`), TP4 CE Butterfly, TP8 AllGather, Lossless Codec wire format, DeepJIT cache internals, and upstream provenance |
 | [docs/tuning.md](docs/tuning.md) | 1D Payload-Bytes Lower-Envelope autotuner, cache key schemas, TP8 rank placement, validation & code formatting |
+| [docs/vllm_integration.md](docs/vllm_integration.md) | Standalone vLLM adapter (`VllmPcieIpcAllReduce`), preset token tiers, Graph/Eager boundary (`cudagraph_max_batch`), and 4× L40S serving measurements |
 | [docs/benchmarks/README.md](docs/benchmarks/README.md) | Hardware, timing protocol, correctness checks and how to read the AllReduce and AllGather charts |
 | [benchmarks/README.md](benchmarks/README.md) | Reproducible `bench_collectives.py` CLI reference and recipes |
 
