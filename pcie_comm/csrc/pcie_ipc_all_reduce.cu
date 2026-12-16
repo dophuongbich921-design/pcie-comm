@@ -297,8 +297,9 @@ void pcie_ipc_all_reduce(fptr_t handle, TensorView inp, TensorView out, int64_t 
   TVM_FFI_ICHECK(!enable_pdl)
       << "enable_pdl is not supported yet: in the TP8 block kernel the launch-completion "
          "trigger precedes the island ack and barrier flag stores";
-  TVM_FFI_ICHECK(variant >= 0 && variant < ipc::kVariantCount)
-      << "variant must be in [0, " << ipc::kVariantCount << "), got " << variant;
+  TVM_FFI_ICHECK((variant >= 0 && variant < ipc::kLegacyVariantCount) ||
+                 variant == static_cast<int>(ipc::Variant::kLosslessPush))
+      << "unsupported all-reduce variant: " << variant;
   const auto algo = static_cast<ipc::Variant>(variant);
   // Reject rather than silently alias, so one configuration always names one
   // kernel.
@@ -307,6 +308,17 @@ void pcie_ipc_all_reduce(fptr_t handle, TensorView inp, TensorView out, int64_t 
       << "world_size 2 accepts only kUnstaged and kStaged, got variant " << variant;
   TVM_FFI_ICHECK(!(algo == ipc::Variant::kFlatStaged && h->world_size != 8))
       << "kFlatStaged is world_size 8 only, got " << h->world_size;
+  if (algo == ipc::Variant::kLosslessPush) {
+    TVM_FFI_ICHECK_EQ(encode_dlpack_dtype(inp.dtype()), bfloat16_code)
+        << "kLosslessPush requires bfloat16";
+    TVM_FFI_ICHECK_EQ((reinterpret_cast<uintptr_t>(inp.data_ptr()) |
+                       reinterpret_cast<uintptr_t>(out.data_ptr())) &
+                          15u,
+                      0u)
+        << "kLosslessPush requires 16-byte aligned input and output";
+    TVM_FFI_ICHECK(threads % 32 == 0 && numel >= 131072)
+        << "kLosslessPush requires whole warps and at least 256 KiB";
+  }
   // Only the block-partitioned TP8 kernel needs this: it derives its chunk
   // from blockIdx.x & 3. Every other kernel uses flat grid-stride loops and
   // accepts any block count.

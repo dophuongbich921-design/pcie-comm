@@ -17,6 +17,7 @@ from ._ag_rs.workspace import PCIE_IPC_MAX_BLOCKS, _PcieIpcWorkspace
 from .pcie_ipc_ag_policy import (
     PcieIpcAllGatherLaunchConfig,
     PcieIpcAllGatherVariant,
+    _BF16_VARIANTS,
     _CODEC_VARIANTS,
     _RELAY_VARIANTS,
     _is_launchable,
@@ -27,16 +28,18 @@ from .tuning import CompiledEnvelope
 
 _TUNING_SPEC = PcieIpcCollectiveTuningSpec(
     cache_stem="pcie_ipc_all_gather",
-    version=12,
+    version=16,
     config_type=PcieIpcAllGatherLaunchConfig,
     variant_type=PcieIpcAllGatherVariant,
     grid_variants=(
         PcieIpcAllGatherVariant.FLAT_PUSH,
         PcieIpcAllGatherVariant.RECURSIVE_DOUBLING,
+        PcieIpcAllGatherVariant.ISLAND_PUSH,
+        PcieIpcAllGatherVariant.LOSSLESS_PUSH,
     ),
     fixed_configs=(PcieIpcAllGatherLaunchConfig(1, 32, PcieIpcAllGatherVariant.COPY_ENGINE),),
     is_launchable=_is_launchable,
-    codec_variants=_CODEC_VARIANTS,
+    codec_variants=_BF16_VARIANTS,
     large_codec_variants=(PcieIpcAllGatherVariant.LOSSLESS_ROTATING_RING_3BIT,),
 )
 
@@ -47,7 +50,8 @@ class PcieIpcAllGatherWorkspace(_PcieIpcWorkspace):
     ``max_numel`` is the largest rank-local **input** shard, not the gathered
     output size. Input has shape ``[local_rows, hidden]`` and output is
     rank-major with shape ``[world_size * local_rows, hidden]``.
-    BF16 tuning compares raw transport with compressed ring, recursive doubling and the relay and rotating-ring schedules on ordered TP8.
+    BF16 tuning compares raw transport, SM tile push and CE codecs, including
+    relay and rotating-ring schedules on ordered TP8.
     Set ``enable_codec=False`` to omit the shared codec slab.
     ``tune_mode="eager"`` times direct launches, including host submission, and
     loads eager-measured tactics. ``"graph"`` measures CUDA Graph replay.
@@ -184,7 +188,7 @@ class PcieIpcAllGatherWorkspace(_PcieIpcWorkspace):
             )
         elif not isinstance(config, PcieIpcAllGatherLaunchConfig):
             raise TypeError("config must be a PcieIpcAllGatherLaunchConfig")
-        elif config.variant in _CODEC_VARIANTS and not self.codec_supported:
+        elif config.variant in _BF16_VARIANTS and not self.codec_supported:
             raise ValueError("BF16 AllGather codec is not enabled for this workspace")
         elif not _is_launchable(
             self.world_size,
@@ -212,13 +216,13 @@ class PcieIpcAllGatherWorkspace(_PcieIpcWorkspace):
         config: PcieIpcAllGatherLaunchConfig,
     ) -> None:
         # All transports produce output in source-rank order.
-        #   0..2 -> raw bytes (SM push, SM recursive doubling, or CE)
+        #   0..2, 9 -> raw bytes (SM push, SM recursive doubling, or CE)
         #   3    -> compressed CE ring      -> decode into out[owner]
         #   4    -> compressed CE doubling  -> decode into out[owner]
         #   5..6 -> compressed island relay with one or two bridge pairs
         #   7    -> one rotating cross-island sender per island
         #   8    -> same rotating edge schedule with the 3-bit encoder
-        # All compressed schedules share the ring-sized workspace. The low seven bits
+        # All compressed CE schedules share the ring-sized workspace. The low seven bits
         # of code hold the piece count. The remaining bits hold the decode grid size.
         if config.variant in _CODEC_VARIANTS:
             assert self._codec is not None

@@ -41,6 +41,8 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "pcie_comm/comm/pcie_ipc_lossless_push.cuh"
+
 namespace pcie_comm {
 namespace comm {
 namespace pcie_ipc {
@@ -64,7 +66,7 @@ constexpr int kScratchRegionCount = 2;
 //
 // Flags are strided a full sector apart because a peer writes them over PCIe;
 // two sharing a sector turn a store into a read-modify-write on the root
-// complex. phase_offset() packs int32 contiguously and so could not host them.
+// complex. SM phase records use the same spacing.
 constexpr int kCeFlagStride = 128;
 constexpr int kCeMaxPieces = 4;
 // Block size of the ring's add kernel. Fixed, not tuned: the ring is bound by
@@ -110,9 +112,10 @@ enum class Variant : int {
   kCopyEngineIsland = 5,     // 4+4 decomposition; world_size 8 and rootcplx only
   kCopyEngineRingMemop = 6,  // SM80+ ring with per-piece CE publication
   kCopyEngineButterfly = 7,  // TP4 butterfly with per-piece GPU flags
+  kLosslessPush = 13,
 };
 
-constexpr int kVariantCount = 8;
+constexpr int kLegacyVariantCount = 8;
 
 // Which staging area a kernel uses. The kernels come in two protocol families
 // and a region may hold only one of them.
@@ -570,15 +573,21 @@ __device__ __forceinline__ void read_contributions(typename PackTraits<T>::Pack 
   }
 }
 
+__host__ __device__ constexpr int phase_stride_words(int world_size) {
+  return world_size == 2 ? 1 : common::kFlagStrideWords;
+}
+
 __device__ __forceinline__ int phase_offset(int phase, int block, int peer, int max_blocks,
                                             int world_size) {
   // Epoch slots occupy [0, max_blocks). Barrier slots start after that
   // dedicated prefix so phase 0 can never corrupt an epoch.
-  return max_blocks + phase * max_blocks * world_size + block * world_size + peer;
+  return max_blocks +
+         ((phase * max_blocks + block) * world_size + peer) * phase_stride_words(world_size);
 }
 
-__device__ __forceinline__ int flag_offset(int block, int max_blocks, int world_size) {
-  return max_blocks + kSignalPhases * max_blocks * world_size + block;
+__host__ __device__ __forceinline__ int flag_offset(int block, int max_blocks, int world_size) {
+  return max_blocks + kSignalPhases * max_blocks * world_size * phase_stride_words(world_size) +
+         block;
 }
 
 // Call-level double-buffer state: the epoch at [0] and the arrival counter at
@@ -607,8 +616,7 @@ __device__ __forceinline__ int flag_offset(int block, int max_blocks, int world_
 // collectives, so every rank is on the same call parity.
 __host__ __device__ __forceinline__ int scratch_state_offset(int max_blocks, int world_size,
                                                              ScratchRegion region) {
-  return max_blocks + kSignalPhases * max_blocks * world_size + max_blocks +
-         2 * static_cast<int>(region);
+  return flag_offset(max_blocks, max_blocks, world_size) + 2 * static_cast<int>(region);
 }
 
 // Debug only: pin every call to half 0, i.e. the pre-double-buffer behaviour.
@@ -1168,7 +1176,7 @@ __global__ __launch_bounds__(1024, 1) void ipc_rsag_ring_push_param_kernel(
   pdl_grid_release_const<UsePdl>();
 }
 
-// TP4 STAGED and TP8 FLAT_STAGED. R1 alone reduces chunk C1.
+// TP4 STAGED for small inputs and TP8 FLAT_STAGED. R1 alone reduces chunk C1.
 //   C1 from each rank -> R1's per-source slots -> sum(C1) -> output[C1] on every rank
 // R1 reads its own contribution from input. The last owner also takes any
 // remainder, including all packs when there are fewer packs than ranks.
@@ -1231,14 +1239,14 @@ __global__ __launch_bounds__(1024, 1) void ipc_rsag_push_param_kernel(
   debug_commit_per_block_epoch(epoch_slot, epoch);
 }
 
-// TP8 UNSTAGED. Each four-rank island reduces the same chunk. For C1 the owners are R1 and R5.
+// TP4 STAGED and TP8 UNSTAGED. For stripe C1 the owners are R1 and, at TP8, R5.
 //   C1 from R0..R3 -> R1 <-- exchange island sums --> R5 <- C1 from R4..R7
 //                     |                               |
 //                     +-> C1 to R0..R3                +-> C1 to R4..R7
 // Each pack has its own sentinel wait and clear. Index the cross-island slot by
 // the paired owner's global rank.
-template <typename T, bool UsePdl>
-__global__ __launch_bounds__(1024, 1) void ipc_topo_rsag8_push_param_kernel(
+template <typename T, int WorldSize, bool UsePdl>
+__global__ __launch_bounds__(1024, 1) void ipc_striped_rsag_kernel(
     const PushOneshotParamData<T> __grid_constant__ params) {
   using Pack = typename PackTraits<T>::Pack;
   pdl_grid_sync_const<UsePdl>();
@@ -1249,10 +1257,9 @@ __global__ __launch_bounds__(1024, 1) void ipc_topo_rsag8_push_param_kernel(
   int stage_offset = epoch * params.epoch_stride_packs;
   int tid = blockIdx.x * blockDim.x + threadIdx.x;
   int stride = gridDim.x * blockDim.x;
-  int part = params.num_packs / 4;
-  int base = params.rank < 4 ? 0 : 4;
-  int cross_base = base ^ 4;
-  int local_rank = params.rank - base;
+  static_assert(WorldSize == 4 || WorldSize == 8);
+  const int base = WorldSize == 8 ? params.rank & 4 : 0;
+  const int local_rank = params.rank - base;
 
   const auto* input = reinterpret_cast<const Pack*>(params.input);
   auto* output = reinterpret_cast<Pack*>(params.output);
@@ -1261,7 +1268,8 @@ __global__ __launch_bounds__(1024, 1) void ipc_topo_rsag8_push_param_kernel(
   const int my_slot = stage_offset + params.rank * params.rank_stride_packs;
 
   for (int idx = tid; idx < params.num_packs; idx += stride) {
-    const int chunk = rsag_owner_for_pack<4>(idx, part);
+    const int chunk = params.num_packs >= 32768 ? (idx / 32) & 3
+                                                : rsag_owner_for_pack<4>(idx, params.num_packs / 4);
     const int owner = base + chunk;
     const Pack own = sentinel_pack<T>(load_input_pack<T>(input, idx));
     if (owner != params.rank) {
@@ -1273,20 +1281,22 @@ __global__ __launch_bounds__(1024, 1) void ipc_topo_rsag8_push_param_kernel(
       read_contributions<T>(values, own, local_buffer,
                             stage_offset + base * params.rank_stride_packs + idx,
                             params.rank_stride_packs, local_rank);
-      const Pack local_sum = reduce_loaded_packs<T, 4>(values);
+      Pack sum = reduce_loaded_packs<T, 4>(values);
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         if (i != local_rank)
           store_pack_volatile<T>(local_buffer,
                                  stage_offset + (base + i) * params.rank_stride_packs + idx, reset);
       }
-      const int cross_owner = cross_base + chunk;
-      auto* cross_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[cross_owner]);
-      store_pack_volatile<T>(cross_buffer, my_slot + idx, sentinel_pack<T>(local_sum));
-      const int cross_read = stage_offset + cross_owner * params.rank_stride_packs + idx;
-      const Pack sum = add_pack<T>(local_sum, wait_sentinel_pack<T>(local_buffer, cross_read));
+      if constexpr (WorldSize == 8) {
+        const int cross_owner = owner ^ 4;
+        auto* cross_buffer = reinterpret_cast<Pack*>(params.tmp_ptrs[cross_owner]);
+        store_pack_volatile<T>(cross_buffer, my_slot + idx, sentinel_pack<T>(sum));
+        const int cross_read = stage_offset + cross_owner * params.rank_stride_packs + idx;
+        sum = add_pack<T>(sum, wait_sentinel_pack<T>(local_buffer, cross_read));
+        store_pack_volatile<T>(local_buffer, cross_read, reset);
+      }
       output[idx] = sum;
-      store_pack_volatile<T>(local_buffer, cross_read, reset);
       const Pack publish = sentinel_pack<T>(sum);
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -1304,6 +1314,128 @@ __global__ __launch_bounds__(1024, 1) void ipc_topo_rsag8_push_param_kernel(
 
   debug_commit_per_block_epoch(epoch_slot, epoch);
   pdl_grid_release_const<UsePdl>();
+}
+
+struct PushStripe {
+  const PushOneshotParamData<nv_bfloat16>& params;
+  int stage_offset;
+  int pack;
+  int tiled_end;
+
+  __device__ __forceinline__ uint4* staging(int dst) const {
+    return reinterpret_cast<uint4*>(params.tmp_ptrs[dst]) + stage_offset;
+  }
+
+  __device__ __forceinline__ lossless_push::TileView tile(int dst, int src) const {
+    return lossless_push::tile_view(staging(dst), params.rank_stride_packs, dst, src, pack);
+  }
+
+  template <bool Sum>
+  __device__ __forceinline__ uint4 receive(int src) const {
+    if (pack >= tiled_end)
+      return common::load_global_volatile_u4(staging(params.rank) + src * params.rank_stride_packs +
+                                             pack);
+    return tile(params.rank, src).unpack<Sum>();
+  }
+
+  template <bool Broadcast, bool Sum>
+  __device__ __forceinline__ void send(uint4 value, int dst) const {
+    bool compact = false;
+    if (pack < tiled_end)
+      value = lossless_push::encode_tile<Sum>(value, compact);
+#pragma unroll
+    for (int offset = 0; offset < (Broadcast ? 3 : 1); ++offset) {
+      const int peer = Broadcast ? params.rank ^ (offset + 1) : dst;
+      if (pack < tiled_end)
+        tile(peer, params.rank).store(value, compact);
+      else
+        common::store_global_volatile_u4(
+            staging(peer) + params.rank * params.rank_stride_packs + pack, value);
+    }
+  }
+};
+
+template <int WorldSize>
+__global__ __launch_bounds__(1024, 1) void ipc_lossless_push_kernel(
+    const PushOneshotParamData<nv_bfloat16> __grid_constant__ params) {
+  static_assert(WorldSize == 4 || WorldSize == 8);
+  const int rank = params.rank;
+  const int base = rank & 4;
+  int32_t* counter = reinterpret_cast<int32_t*>(params.signal_ptrs[rank]) +
+                     flag_offset(blockIdx.x, params.max_blocks, WorldSize);
+  const int flag = static_cast<int32_t>(static_cast<uint32_t>(load_acquire_i32(counter)) + 1u);
+  int32_t* epoch_slot = params.epoch_slots + blockIdx.x;
+  const int epoch = advance_scratch_epoch(params.scratch_state, epoch_slot);
+  const int stage_offset = epoch * params.epoch_stride_packs;
+  const int start = blockIdx.x * blockDim.x + threadIdx.x;
+  const int stride = gridDim.x * blockDim.x;
+  const int part = ((params.num_packs + 127) / 128) * 32;
+  const auto* input = reinterpret_cast<const uint4*>(params.input);
+  auto* output = reinterpret_cast<uint4*>(params.output);
+
+  const int owner_start = (rank - base) * part;
+  const int owner_end = min(owner_start + part, params.num_packs);
+  const int waves = WorldSize == 8 ? min(kSignalPhases - 2, (part + stride - 1) / stride) : 1;
+  const int wave_stride = waves * stride;
+  const int last = waves + (WorldSize == 8);
+  for (int phase = 0; phase <= last; ++phase) {
+    if (phase > 0 && phase <= waves) {
+      const int first = owner_start + (phase - 1) * stride;
+      for (int pack = first + start; pack < owner_end; pack += wave_stride) {
+        const PushStripe stripe{params, stage_offset, pack, owner_end & ~31};
+        uint4 sum;
+#pragma unroll
+        for (int local = 0; local < 4; ++local) {
+          const int peer = base + local;
+          const uint4 value =
+              peer == rank ? common::load_global_nc_u4(input + pack) : stripe.receive<false>(peer);
+          sum = local == 0 ? value : packed_add_u4<nv_bfloat16>(sum, value);
+        }
+        common::store_global_u4(output + pack, sum);
+        if constexpr (WorldSize == 8)
+          stripe.send<false, true>(sum, rank ^ 4);
+        else
+          stripe.send<true, true>(sum, rank);
+      }
+    }
+    if (phase < waves) {
+      for (int offset = 1; offset < 4; ++offset) {
+        const int owner = rank ^ offset;
+        const int begin = (owner - base) * part;
+        const int first = begin + phase * stride;
+        const int end = min(begin + part, params.num_packs);
+        for (int pack = first + start; pack < end; pack += wave_stride) {
+          const PushStripe stripe{params, stage_offset, pack, end & ~31};
+          stripe.send<false, false>(common::load_global_nc_u4(input + pack), owner);
+        }
+      }
+    }
+    if (WorldSize == 8 && phase >= 2) {
+      const int first = owner_start + (phase - 2) * stride;
+      for (int pack = first + start; pack < owner_end; pack += wave_stride) {
+        const PushStripe stripe{params, stage_offset, pack, owner_end & ~31};
+        const uint4 sum = packed_add_u4<nv_bfloat16>(common::load_global_volatile_u4(output + pack),
+                                                     stripe.receive<true>(rank ^ 4));
+        common::store_global_u4(output + pack, sum);
+        stripe.send<true, true>(sum, rank);
+      }
+    }
+    const uint32_t partner = WorldSize == 8 && phase > 0 && phase <= waves ? 1u << (rank ^ 4) : 0;
+    block_barrier_mask(params.signal_ptrs, rank, WorldSize, params.max_blocks, phase, flag,
+                       (15u << base) | partner);
+  }
+  for (int offset = 1; offset < 4; ++offset) {
+    const int owner = rank ^ offset;
+    const int begin = (owner - base) * part;
+    const int limit = min(begin + part, params.num_packs);
+    for (int pack = begin + start; pack < limit; pack += stride) {
+      const PushStripe stripe{params, stage_offset, pack, limit & ~31};
+      common::store_global_u4(output + pack, stripe.receive<true>(owner));
+    }
+  }
+  if (threadIdx.x == 0)
+    store_release_i32(counter, flag);
+  debug_commit_per_block_epoch(epoch_slot, epoch);
 }
 
 // TP8 staged topology RS/AG push.
@@ -1740,7 +1872,7 @@ struct WorkspaceLayout {
 inline WorkspaceLayout compute_workspace_layout(int world_size, int64_t max_numel, int elem_size,
                                                 int max_blocks) {
   const size_t epoch_slots = static_cast<size_t>(max_blocks);
-  const size_t barrier_slots = static_cast<size_t>(kSignalPhases) *
+  const size_t barrier_slots = static_cast<size_t>(kSignalPhases) * phase_stride_words(world_size) *
                                static_cast<size_t>(max_blocks) * static_cast<size_t>(world_size);
   const size_t flag_slots = static_cast<size_t>(max_blocks);
   // {epoch, arrival} per scratch region, in ScratchRegion order. Appended at
@@ -1870,9 +2002,9 @@ inline cudaError_t launch_tp4_oneshot(const PushOneshotParamData<T>& params, dim
 //     2    kUnstaged     ipc_tp2_remote_push_kernel<false>     (block scratch)
 //     2    kStaged       ipc_tp2_remote_push_kernel<true>      (block scratch)
 //     4    kUnstaged     push_oneshot_param_kernel             (pack  scratch)
-//     4    kStaged       ipc_rsag_push_param_kernel<4>         (pack  scratch)
+//     4    kStaged       ipc_striped_rsag_kernel<4>            (pack  scratch)
 //     4    kStagedRing   ipc_rsag_ring_push_param_kernel<4>    (block scratch)
-//     8    kUnstaged     ipc_topo_rsag8_push_param_kernel      (pack  scratch)
+//     8    kUnstaged     ipc_striped_rsag_kernel<8>            (pack  scratch)
 //     8    kStaged       ipc_topo_rsag8_block_param_kernel     (block scratch)
 //     8    kStagedRing   ipc_topo_rsag8_ring_push_param_kernel (block scratch)
 //     8    kFlatStaged   ipc_rsag_push_param_kernel<8>         (pack  scratch)
@@ -1951,6 +2083,16 @@ cudaError_t all_reduce(const T* input, T* output, int64_t numel, const PeerViews
   params.rank = rank;
   params.max_blocks = max_blocks;
 
+  if (variant == Variant::kLosslessPush) {
+    if constexpr (std::is_same_v<T, nv_bfloat16>) {
+      if (world_size == 4)
+        return launch(ipc_lossless_push_kernel<4>, grid, cta, stream, false, params);
+      if (world_size == 8)
+        return launch(ipc_lossless_push_kernel<8>, grid, cta, stream, false, params);
+    }
+    return cudaErrorInvalidValue;
+  }
+
 #define FI_PCIE_IPC_LAUNCH(KERNEL_EXPR, PDL) launch(KERNEL_EXPR, grid, cta, stream, PDL, params)
 
 #define FI_PCIE_IPC_SELECT(PDL)                                                            \
@@ -1958,7 +2100,7 @@ cudaError_t all_reduce(const T* input, T* output, int64_t numel, const PeerViews
     if (world_size == 8) {                                                                 \
       switch (variant) {                                                                   \
         case Variant::kUnstaged:                                                           \
-          return FI_PCIE_IPC_LAUNCH((ipc_topo_rsag8_push_param_kernel<T, PDL>), PDL);      \
+          return FI_PCIE_IPC_LAUNCH((ipc_striped_rsag_kernel<T, 8, PDL>), PDL);            \
         case Variant::kStaged:                                                             \
           return FI_PCIE_IPC_LAUNCH((ipc_topo_rsag8_block_param_kernel<T, PDL>), PDL);     \
         case Variant::kStagedRing:                                                         \
@@ -1972,7 +2114,9 @@ cudaError_t all_reduce(const T* input, T* output, int64_t numel, const PeerViews
       case Variant::kUnstaged:                                                             \
         return launch_tp4_oneshot<T, PDL>(params, grid, cta, stream);                      \
       case Variant::kStaged:                                                               \
-        return FI_PCIE_IPC_LAUNCH((ipc_rsag_push_param_kernel<T, 4, PDL>), PDL);           \
+        if (params.num_packs < 32768)                                                      \
+          return FI_PCIE_IPC_LAUNCH((ipc_rsag_push_param_kernel<T, 4, PDL>), PDL);         \
+        return FI_PCIE_IPC_LAUNCH((ipc_striped_rsag_kernel<T, 4, PDL>), PDL);              \
       case Variant::kStagedRing:                                                           \
         return FI_PCIE_IPC_LAUNCH((ipc_rsag_ring_push_param_kernel<T, 4, PDL>), PDL);      \
       default:                                                                             \

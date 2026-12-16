@@ -168,14 +168,22 @@ void pcie_ipc_all_gather(fptr_t handle, TensorView inp, TensorView out, int64_t 
       << "blocks must be in (0, " << h->layout.max_blocks << "], got " << blocks;
   TVM_FFI_ICHECK(threads >= 32 && threads <= common::kMaxThreads && threads % 32 == 0)
       << "threads must be warp-aligned and in [32, " << common::kMaxThreads << "], got " << threads;
-  // This FFI accepts raw variants 0..2. Python routes compressed variants 3 and 4
-  // to pcie_ipc_lossless_ce.cu with their own IPC layout, epoch, and handle.
-  TVM_FFI_ICHECK(variant >= 0 && variant < ipc::kVariantCount)
-      << "variant must be in [0, " << ipc::kVariantCount << "), got " << variant;
+  TVM_FFI_ICHECK((variant >= 0 && variant <= static_cast<int>(ipc::Variant::kCopyEngine)) ||
+                 variant == static_cast<int>(ipc::Variant::kIslandPush) ||
+                 variant == static_cast<int>(ipc::Variant::kLosslessPush))
+      << "unsupported all-gather variant: " << variant;
 
   const auto algorithm = static_cast<ipc::Variant>(variant);
-  TVM_FFI_ICHECK(!(algorithm == ipc::Variant::kFlatPush && h->layout.world_size != 4))
-      << "kFlatPush is admitted only for world_size 4";
+  TVM_FFI_ICHECK(algorithm != ipc::Variant::kFlatPush || h->layout.world_size >= 4)
+      << "kFlatPush requires world_size 4 or 8";
+  TVM_FFI_ICHECK(algorithm != ipc::Variant::kIslandPush || h->layout.world_size == 8)
+      << "kIslandPush requires world_size 8";
+  if (algorithm == ipc::Variant::kLosslessPush) {
+    TVM_FFI_ICHECK(h->layout.world_size == 4 || h->layout.world_size == 8)
+        << "kLosslessPush requires world_size 4 or 8";
+    TVM_FFI_ICHECK_EQ(encode_dlpack_dtype(inp.dtype()), bfloat16_code)
+        << "kLosslessPush requires bfloat16";
+  }
   if (algorithm == ipc::Variant::kCopyEngine) {
     TVM_FFI_ICHECK_EQ(blocks, 1) << "kCopyEngine requires blocks=1";
     TVM_FFI_ICHECK_EQ(threads, 32) << "kCopyEngine requires threads=32";

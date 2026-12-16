@@ -36,8 +36,20 @@ def test_lossless_all_gather_output_and_overlap(monkeypatch):
     assert not ws.supports(inp.flatten()[:-1])
 
 
-@pytest.mark.parametrize("winner", ["COPY_ENGINE", "LOSSLESS_RING", "LOSSLESS_RECURSIVE_DOUBLING",
-                                   "LOSSLESS_RELAY_ONE", "LOSSLESS_RELAY_TWO", "LOSSLESS_ROTATING_RING"])
+@pytest.mark.parametrize(
+    "winner",
+    [
+        "COPY_ENGINE",
+        "FLAT_PUSH",
+        "ISLAND_PUSH",
+        "LOSSLESS_PUSH",
+        "LOSSLESS_RING",
+        "LOSSLESS_RECURSIVE_DOUBLING",
+        "LOSSLESS_RELAY_ONE",
+        "LOSSLESS_RELAY_TWO",
+        "LOSSLESS_ROTATING_RING",
+    ],
+)
 def test_plain_gather_dispatches_measured_winner_after_reload(tmp_path, monkeypatch, winner):
     from pcie_comm.comm.tuning import profiler
 
@@ -118,6 +130,30 @@ def test_gather_tuner_filters_codec_candidates_and_cache_hits(dtype, codec_suppo
     assert (int(ag.PcieIpcAllGatherVariant.COPY_ENGINE), 1, 32) in tactics
 
 
+@pytest.mark.parametrize("world,ordered", [(2, False), (4, False), (8, False), (8, True)])
+@pytest.mark.parametrize(
+    "dtype,enabled", [(torch.bfloat16, True), (torch.bfloat16, False), (torch.float16, True)]
+)
+def test_lossless_push_uses_sm_grid_and_bf16_admission(world, ordered, dtype, enabled):
+    workspace = SimpleNamespace(
+        world_size=world,
+        max_blocks=8,
+        element_size=2,
+        ordered_4plus4=ordered,
+        codec_supported=enabled,
+    )
+    adapter = CollectiveEnvelopeAdapter(workspace, ag._TUNING_SPEC)
+    variant = int(ag.PcieIpcAllGatherVariant.LOSSLESS_PUSH)
+    assert variant == 10
+    assert ag._TUNING_SPEC.version == 16
+    allowed = enabled and dtype == torch.bfloat16 and (world == 4 or (world == 8 and ordered))
+    tactic = (variant, 3, 256)
+    assert (tactic in adapter.candidate_tactics(65536, dtype)) == allowed
+    assert adapter.is_launchable(tactic, 65536, dtype) == allowed
+    for blocks, threads in ((16, 64), (1, 8), (2, 1024)):
+        assert not adapter.is_launchable((variant, blocks, threads), 65536, dtype)
+
+
 def _check_gather_schedules(world, rank, port, cache_path):
     import torch.distributed as dist
     from pcie_comm import PcieIpcAllGatherWorkspace
@@ -138,10 +174,21 @@ def _check_gather_schedules(world, rank, port, cache_path):
     )
     try:
         with PcieIpcAllGatherWorkspace(dist.group.WORLD, capacity, tune_cache=cache_path) as ws:
+            if world == 4 or (world == 8 and ws.ordered_4plus4):
+                configs += (
+                    Config(3, 256, Variant.LOSSLESS_PUSH),
+                    Config(1, 64, Variant.LOSSLESS_PUSH),
+                )
+            if world == 8:
+                configs += (Config(1, 128, Variant.FLAT_PUSH),)
             if world == 8 and ws.ordered_4plus4:
-                configs += (Config(4, 64, Variant.LOSSLESS_RELAY_ONE),
-                            Config(2, 64, Variant.LOSSLESS_RELAY_TWO),
-                            Config(4, 64, Variant.LOSSLESS_ROTATING_RING))
+                configs += (
+                    Config(3, 256, Variant.ISLAND_PUSH),
+                    Config(2, 128, Variant.RECURSIVE_DOUBLING),
+                    Config(4, 64, Variant.LOSSLESS_RELAY_ONE),
+                    Config(2, 64, Variant.LOSSLESS_RELAY_TWO),
+                    Config(4, 64, Variant.LOSSLESS_ROTATING_RING),
+                )
             for n in (8, capacity):
                 x = torch.empty((1, n), dtype=torch.bfloat16, device="cuda")
                 expected = x.new_empty((world, n))
@@ -155,8 +202,14 @@ def _check_gather_schedules(world, rank, port, cache_path):
                 with torch.cuda.graph(graph):
                     for cfg, out in zip(configs, outputs):
                         ws.all_gather(x, out=out, config=cfg)
-                for turn in range(6):
-                    if (rank + turn) % 3 == 0:
+                for turn in range(7):
+                    if turn == 6:
+                        x.fill_(-7.96875)
+                        x.view(torch.int16)[:, 256:258] = -1
+                    elif turn == 5:
+                        x.normal_()
+                        x.view(torch.int16)[:, ::8192] = -32768
+                    elif (rank + turn) % 3 == 0:
                         x.view(torch.int16).random_(-32768, 32768)
                         x.view(torch.int16)[0, :4] = torch.tensor(
                             [0, -32768, 0x7FC1, 0x7F80], dtype=torch.int16, device="cuda"

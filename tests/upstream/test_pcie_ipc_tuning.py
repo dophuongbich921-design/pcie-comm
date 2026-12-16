@@ -57,7 +57,7 @@ def test_candidate_rejections_match_the_documented_rules() -> None:
         for v in (
             IpcVariant.COPY_ENGINE_RING_MEMOP,
             IpcVariant.COPY_ENGINE_BUTTERFLY,
-            *policy._CODEC_VARIANTS,
+            *policy._BF16_VARIANTS,
         )
         for b in tuning.TUNE_BLOCKS
         for t in tuning.TUNE_THREADS
@@ -72,7 +72,7 @@ def test_candidate_rejections_match_the_documented_rules() -> None:
             int(IpcVariant.COPY_ENGINE_ISLAND),
             int(IpcVariant.COPY_ENGINE_RING_MEMOP),
             int(IpcVariant.COPY_ENGINE_BUTTERFLY),
-            *map(int, policy._CODEC_VARIANTS),
+            *map(int, policy._BF16_VARIANTS),
         )
         or (
             t[0] == int(IpcVariant.COPY_ENGINE_RING)

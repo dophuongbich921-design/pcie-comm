@@ -8,6 +8,36 @@ from pcie_comm.comm.pcie_ipc_ag_policy import (
 )
 
 
+@pytest.mark.parametrize("world,ordered", [(2, False), (4, False), (8, False), (8, True)])
+def test_raw_gather_push_admission_and_cached_dispatch(world, ordered):
+    import torch
+    from types import SimpleNamespace
+
+    from pcie_comm.comm._ag_rs.tuning import CollectiveEnvelopeAdapter
+    from pcie_comm.comm.pcie_ipc_ag import _TUNING_SPEC
+
+    workspace = SimpleNamespace(
+        world_size=world,
+        max_blocks=8,
+        element_size=2,
+        ordered_4plus4=ordered,
+        codec_supported=False,
+    )
+    adapter = CollectiveEnvelopeAdapter(workspace, _TUNING_SPEC)
+    tactics = adapter.candidate_tactics(8192, torch.bfloat16)
+    assert int(PcieIpcAllGatherVariant.ISLAND_PUSH) == 9
+    for variant, allowed in (
+        (PcieIpcAllGatherVariant.FLAT_PUSH, world in (4, 8)),
+        (PcieIpcAllGatherVariant.ISLAND_PUSH, world == 8 and ordered),
+    ):
+        tactic = (int(variant), 2, 128)
+        assert (tactic in tactics) == allowed
+        assert adapter.is_launchable(tactic, 8192, torch.bfloat16) == allowed
+        assert not _is_launchable(
+            world, PcieIpcAllGatherLaunchConfig(True, 128, variant), 8, ordered
+        )
+
+
 @pytest.mark.parametrize(
     "world,ordered,allowed",
     [(2, False, False), (4, True, False), (8, False, False), (8, True, True)],

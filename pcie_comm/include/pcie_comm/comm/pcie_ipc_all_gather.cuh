@@ -41,6 +41,7 @@
 #include <limits>
 
 #include "pcie_comm/comm/pcie_ipc_common.cuh"
+#include "pcie_comm/comm/pcie_ipc_lossless_push.cuh"
 
 namespace pcie_comm {
 namespace comm {
@@ -59,9 +60,9 @@ enum class Variant : int {
   kFlatPush = 0,
   kRecursiveDoubling = 1,
   kCopyEngine = 2,
+  kIslandPush = 9,
+  kLosslessPush = 10,
 };
-
-constexpr int kVariantCount = 3;
 
 // Byte and signal offsets within one rank's CUDA IPC slab. The two SM staging
 // regions are call-level double buffers. A CE-enabled workspace
@@ -360,13 +361,23 @@ __global__ void copy_engine_all_rank_barrier(CopyEngineBarrierParams params) {
   }
 }
 
+__device__ __forceinline__ lossless_push::TileView tile_view(const KernelParams& params,
+                                                             uint32_t slot, int dst, int src,
+                                                             int64_t pack) {
+  return lossless_push::tile_view(staging_base(params, slot, dst), params.pack_stride, dst, src,
+                                  pack);
+}
+
 // FLAT_PUSH at TP4. Follow R2's shard X2 while every source pushes its own shard.
 //   R2: X2 -> local out[2] and staging[2] on R0, R1, and R3
 //   matching CTAs rendezvous -> R0, R1, and R3 copy local staging[2] to out[2]
 // Source slots in staging are pack_stride apart (workspace capacity). Output
 // slots are shard_packs apart (the input length for this call).
-template <int WorldSize, int StaticRank>
-__global__ __launch_bounds__(ipc::kMaxThreads, 1) void flat_push_kernel(KernelParams params) {
+template <int WorldSize, int StaticRank, bool Island, bool Compress = false>
+__global__ __launch_bounds__(ipc::kMaxThreads, 1) void push_kernel(KernelParams params) {
+  static_assert(!Island || WorldSize == 8);
+  constexpr int fanout = Island ? 4 : WorldSize;
+  constexpr int partner = StaticRank ^ 4;
   uint32_t* self_signal = signal_base(params, StaticRank);
   const uint32_t slot = ipc::select_staging_slot(self_signal, params.call_epoch_word,
                                                  params.call_blocks_arrived_word);
@@ -374,29 +385,70 @@ __global__ __launch_bounds__(ipc::kMaxThreads, 1) void flat_push_kernel(KernelPa
   uint4* output = reinterpret_cast<uint4*>(params.output);
   const int64_t start = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  const int64_t tiled = Compress && params.pack_stride >= 64 ? params.shard_packs / 32 * 32 : 0;
 
   for (int64_t pack = start; pack < params.shard_packs; pack += stride) {
     const uint4 value = ipc::load_global_nc_u4(input + pack);
     ipc::store_global_u4(output + static_cast<int64_t>(StaticRank) * params.shard_packs + pack,
                          value);
+    if (pack < tiled) {
+      bool compact;
+      const uint4 wire = lossless_push::encode_tile(value, compact);
+      if constexpr (Island)
+        tile_view(params, slot, partner, StaticRank, pack).store(wire, compact);
 #pragma unroll
-    for (int offset = 1; offset < WorldSize; ++offset) {
-      const int destination = (StaticRank + offset) % WorldSize;
+      for (int offset = 1; offset < fanout; ++offset)
+        tile_view(params, slot, StaticRank ^ offset, StaticRank, pack).store(wire, compact);
+      continue;
+    }
+#pragma unroll
+    for (int offset = 1; offset < fanout; ++offset) {
+      const int destination = StaticRank ^ offset;
       uint4* destination_region = staging_base(params, slot, destination) +
                                   static_cast<int64_t>(StaticRank) * params.pack_stride;
       ipc::store_global_volatile_u4(destination_region + pack, value);
     }
+    if constexpr (Island) {
+      uint4* bridge = staging_base(params, slot, partner) + StaticRank * params.pack_stride;
+      ipc::store_global_volatile_u4(bridge + pack, value);
+    }
+  }
+
+  const uint4* local_staging = staging_base(params, slot, StaticRank);
+  if constexpr (Island) {
+    block_peer_barrier<WorldSize, StaticRank>(params, partner);
+    for (int64_t pack = start; pack < params.shard_packs; pack += stride) {
+      if (pack < tiled) {
+        bool compact;
+        const uint4 wire = tile_view(params, slot, StaticRank, partner, pack).load(compact);
+#pragma unroll
+        for (int offset = 1; offset < fanout; ++offset)
+          tile_view(params, slot, StaticRank ^ offset, partner, pack).store(wire, compact);
+        continue;
+      }
+      const uint4 value =
+          ipc::load_global_volatile_u4(local_staging + partner * params.pack_stride + pack);
+#pragma unroll
+      for (int offset = 1; offset < fanout; ++offset) {
+        uint4* relay =
+            staging_base(params, slot, StaticRank ^ offset) + partner * params.pack_stride;
+        ipc::store_global_volatile_u4(relay + pack, value);
+      }
+    }
   }
 
   block_all_rank_barrier<WorldSize, StaticRank>(params);
-
-  const uint4* local_staging = staging_base(params, slot, StaticRank);
   for (int64_t pack = start; pack < params.shard_packs; pack += stride) {
 #pragma unroll
     for (int offset = 1; offset < WorldSize; ++offset) {
       const int source_rank = (StaticRank + offset) % WorldSize;
-      const uint4 value = ipc::load_global_volatile_u4(
-          local_staging + static_cast<int64_t>(source_rank) * params.pack_stride + pack);
+      uint4 value;
+      if (pack < tiled) {
+        value = tile_view(params, slot, StaticRank, source_rank, pack).unpack();
+      } else {
+        value = ipc::load_global_volatile_u4(
+            local_staging + static_cast<int64_t>(source_rank) * params.pack_stride + pack);
+      }
       ipc::store_global_u4(output + static_cast<int64_t>(source_rank) * params.shard_packs + pack,
                            value);
     }
@@ -604,9 +656,12 @@ inline cudaError_t launch_static_rank(const KernelParams& params, int rank, int 
                                       cudaStream_t stream) {
   static_assert(CandidateRank >= 0 && CandidateRank < WorldSize);
   if (rank == CandidateRank) {
-    if constexpr (Algorithm == Variant::kFlatPush) {
-      if constexpr (WorldSize == 4) {
-        flat_push_kernel<WorldSize, CandidateRank><<<blocks, threads, 0, stream>>>(params);
+    if constexpr (Algorithm != Variant::kRecursiveDoubling) {
+      constexpr bool compress = Algorithm == Variant::kLosslessPush;
+      constexpr bool island = Algorithm == Variant::kIslandPush || (compress && WorldSize == 8);
+      if constexpr (WorldSize == 8 || (WorldSize == 4 && !island)) {
+        push_kernel<WorldSize, CandidateRank, island, compress>
+            <<<blocks, threads, 0, stream>>>(params);
       } else {
         return cudaErrorInvalidValue;
       }
@@ -627,6 +682,14 @@ inline cudaError_t launch_sm(const KernelParams& params, int rank, int blocks, i
                              Variant variant, cudaStream_t stream) {
   if (variant == Variant::kFlatPush) {
     return launch_static_rank<WorldSize, Variant::kFlatPush>(params, rank, blocks, threads, stream);
+  }
+  if (variant == Variant::kIslandPush) {
+    return launch_static_rank<WorldSize, Variant::kIslandPush>(params, rank, blocks, threads,
+                                                               stream);
+  }
+  if (variant == Variant::kLosslessPush) {
+    return launch_static_rank<WorldSize, Variant::kLosslessPush>(params, rank, blocks, threads,
+                                                                 stream);
   }
   if (variant == Variant::kRecursiveDoubling) {
     return launch_static_rank<WorldSize, Variant::kRecursiveDoubling>(params, rank, blocks, threads,

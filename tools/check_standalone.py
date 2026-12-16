@@ -61,6 +61,7 @@ REQUIRED = {
             "ce_sm120",
             "lossless_codec",
             "lossless_pooled",
+            "lossless_push",
             "lossless_islands",
             "lossless_narrow",
         )

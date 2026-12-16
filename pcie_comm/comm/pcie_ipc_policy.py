@@ -44,10 +44,10 @@ MAX_BLOCKS = AR_MAX_BLOCKS
 
 
 class IpcVariant(IntEnum):
-    """Which backend to launch; values 0-7 mirror ``Variant`` in the header.
+    """Which backend to launch; values 0–7 and 13 mirror ``Variant`` in the header.
 
-    Values are persisted as integers, so they are append-only. LOSSLESS_CODEC
-    is routed in Python to its own module and never passed to the legacy FFI.
+    Values are persisted as integers, so they are append-only. The CE codecs
+    (9–12) use their own module. LOSSLESS_PUSH uses an ordinary SM grid.
     ``FLAT_STAGED`` is accepted at world size 8 only -- at 4 it would name the
     same kernel as ``STAGED``, and at 2 there is no staged-vs-flat distinction.
     """
@@ -80,12 +80,14 @@ class IpcVariant(IntEnum):
     LOSSLESS_ISLAND = 10
     LOSSLESS_ISLAND_STAGGERED = 11
     LOSSLESS_ISLAND_3BIT = 12
+    LOSSLESS_PUSH = 13
 
 
 _ISLAND_CODEC_VARIANTS = (
     IpcVariant.LOSSLESS_ISLAND, IpcVariant.LOSSLESS_ISLAND_STAGGERED, IpcVariant.LOSSLESS_ISLAND_3BIT
 )
 _CODEC_VARIANTS = (IpcVariant.LOSSLESS_CODEC, *_ISLAND_CODEC_VARIANTS)
+_BF16_VARIANTS = (*_CODEC_VARIANTS, IpcVariant.LOSSLESS_PUSH)
 
 
 @dataclass(frozen=True)
@@ -184,6 +186,17 @@ def _is_launchable(
         return False
     if config.variant in _ISLAND_CODEC_VARIANTS and world_size != 8:
         return False
+    if config.variant == IpcVariant.LOSSLESS_PUSH:
+        return (
+            world_size in (4, 8)
+            and elem_size == 2
+            and 0 < config.blocks <= max_blocks
+            and 32 <= config.threads <= 1024
+            and config.threads % 32 == 0
+            and type(numel) is int
+            and numel >= 131072
+            and numel % 8 == 0
+        )
     if config.variant in _CODEC_VARIANTS:
         if world_size not in CODEC_MAX_PIECES or elem_size != 2:
             return False

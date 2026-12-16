@@ -39,13 +39,15 @@ class PcieIpcAllGatherVariant(IntEnum):
     FLAT_PUSH = 0
     RECURSIVE_DOUBLING = 1
     COPY_ENGINE = 2
-    # The compressed schedules use blocks for piece count and threads for decode grid.
+    # CE codecs (3–8) use blocks for piece count and threads for decode grid.
     LOSSLESS_RING = 3
     LOSSLESS_RECURSIVE_DOUBLING = 4
     LOSSLESS_RELAY_ONE = 5
     LOSSLESS_RELAY_TWO = 6
     LOSSLESS_ROTATING_RING = 7
     LOSSLESS_ROTATING_RING_3BIT = 8
+    ISLAND_PUSH = 9
+    LOSSLESS_PUSH = 10
 
 
 _RELAY_VARIANTS = (
@@ -63,6 +65,7 @@ _CODEC_VARIANTS = (
     PcieIpcAllGatherVariant.LOSSLESS_RING,
     PcieIpcAllGatherVariant.LOSSLESS_RECURSIVE_DOUBLING,
 )
+_BF16_VARIANTS = (*_CODEC_VARIANTS, PcieIpcAllGatherVariant.LOSSLESS_PUSH)
 
 
 @dataclass(frozen=True)
@@ -110,7 +113,11 @@ def _is_launchable(
     if config.variant == PcieIpcAllGatherVariant.COPY_ENGINE:
         return world_size in (2, 4, 8) and config.blocks == 1 and config.threads == 32
     if config.variant == PcieIpcAllGatherVariant.FLAT_PUSH:
-        return world_size == 4
+        return world_size in (4, 8)
+    if config.variant == PcieIpcAllGatherVariant.ISLAND_PUSH:
+        return world_size == 8 and ordered_4plus4
+    if config.variant == PcieIpcAllGatherVariant.LOSSLESS_PUSH:
+        return world_size == 4 or (world_size == 8 and ordered_4plus4)
     return config.variant == PcieIpcAllGatherVariant.RECURSIVE_DOUBLING
 
 

@@ -361,9 +361,18 @@ class PcieIpcAllReduceWorkspace:
         #   7    -> TP4 CE butterfly        9 -> BF16 codec with a schedule for each world size
         #   10..11 -> TP8 4+4 with a single or two-wave owner exchange
         #   12 -> same four-stage simultaneous schedule with the 3-bit encoder
-        # SM kernels interpret blocks/threads as launch geometry. The codec uses them
+        # SM kernels including 13 use blocks/threads as launch geometry. The CE codec uses them
         # as piece count and decode grid size. All ranks must select the same protocol
         # so that senders publish to the slots their peers poll.
+        if config.variant == IpcVariant.LOSSLESS_PUSH:
+            if self.world_size == 8 and not self.ordered_4plus4:
+                raise ValueError("TP8 lossless push requires ordered 4+4 topology")
+            if not self.codec_supported or inp.dtype != torch.bfloat16:
+                raise ValueError("BF16 codec is not enabled for this input")
+            if enable_pdl or not _is_launchable(
+                self.world_size, config, self.max_blocks, inp.numel(), inp.element_size()
+            ):
+                raise ValueError("invalid lossless push configuration, shape or PDL request")
         if config.variant in _CODEC_VARIANTS:
             if config.variant in _ISLAND_CODEC_VARIANTS and not self.ordered_4plus4:
                 raise ValueError("island AllReduce requires ordered TP8 4+4 topology")

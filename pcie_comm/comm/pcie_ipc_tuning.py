@@ -13,6 +13,7 @@ from .pcie_ipc_policy import (
     MAX_BLOCKS,
     IpcLaunchConfig,
     IpcVariant,
+    _BF16_VARIANTS,
     _CODEC_VARIANTS,
     _ISLAND_CODEC_VARIANTS,
     _is_launchable,
@@ -36,15 +37,17 @@ PCIE_IPC_TUNE_VERSION = 3
 _PCIE_IPC_MEMOP_TUNE_VERSION = 5
 _PCIE_IPC_PIPELINE_TUNE_VERSION = 5
 _PCIE_IPC_PIPELINE_MEMOP_TUNE_VERSION = 7
-_PCIE_IPC_TP4_PIPELINE_TUNE_VERSION = 12
-_PCIE_IPC_TP4_PIPELINE_MEMOP_TUNE_VERSION = 13
+_PCIE_IPC_TP4_PIPELINE_TUNE_VERSION = 14
+_PCIE_IPC_TP4_PIPELINE_MEMOP_TUNE_VERSION = 15
+_PCIE_IPC_STRIPED_TUNE_VERSION = 8
+_PCIE_IPC_STRIPED_MEMOP_TUNE_VERSION = 9
 
 TUNE_BLOCKS: Tuple[int, ...] = (1, 2, 4, 8, 12, 16, 32, 64, 96, 128)
 TUNE_THREADS: Tuple[int, ...] = (64, 128, 256, 512, 1024)
 
 TABLE_TACTIC = -1
 
-CODEC_TUNING_VERSION = "bf16-ce-v5"
+CODEC_TUNING_VERSION = "bf16-push-v10"
 
 PREFILL_SCREEN_BYTES = 4 * 1024 * 1024
 PREFILL_MIN_THREADS = 256
@@ -100,6 +103,10 @@ def _candidate_tactics_cached(
             continue
         if variant == IpcVariant.LOSSLESS_ISLAND_3BIT and (
             numel is None or numel * elem_size < NARROW_CODEC_TUNE_MIN_BYTES
+        ):
+            continue
+        if variant == IpcVariant.LOSSLESS_PUSH and (
+            not codec_supported or (world_size == 8 and not ordered_4plus4)
         ):
             continue
         if variant in _CODEC_VARIANTS:
@@ -193,6 +200,12 @@ def _cache_key_head(
     codec_signature: Tuple = (),
 ) -> Tuple:
     version = _PCIE_IPC_MEMOP_TUNE_VERSION if memop_supported else PCIE_IPC_TUNE_VERSION
+    if world_size in (4, 8):
+        version = (
+            _PCIE_IPC_STRIPED_MEMOP_TUNE_VERSION
+            if memop_supported
+            else _PCIE_IPC_STRIPED_TUNE_VERSION
+        )
     if pipeline_supported:
         version = (
             _PCIE_IPC_PIPELINE_MEMOP_TUNE_VERSION
@@ -390,7 +403,13 @@ class AllReduceTuningAdapter:
             return False
         if config.variant in _ISLAND_CODEC_VARIANTS and not getattr(ws, "ordered_4plus4", False):
             return False
-        if config.variant in _CODEC_VARIANTS and not self._codec_candidate(dtype):
+        if config.variant in _BF16_VARIANTS and not self._codec_candidate(dtype):
+            return False
+        if (
+            config.variant == IpcVariant.LOSSLESS_PUSH
+            and ws.world_size == 8
+            and not getattr(ws, "ordered_4plus4", False)
+        ):
             return False
         if config.variant == IpcVariant.COPY_ENGINE_RING_MEMOP and not getattr(
             ws, "memop_supported", False

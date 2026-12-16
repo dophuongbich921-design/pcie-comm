@@ -126,6 +126,8 @@ def candidate_configs(
     shard_packs = payload_bytes // PACK_BYTES
     configs: List[_ConfigT] = []
     for variant in spec.grid_variants:
+        if variant in spec.codec_variants and not (codec_supported and element_size == 2):
+            continue
         for block_count in blocks:
             for thread_count in threads:
                 useful_blocks = (shard_packs + thread_count - 1) // thread_count
@@ -141,6 +143,8 @@ def candidate_configs(
     )
     if codec_supported and element_size == 2:
         for variant in spec.codec_variants:
+            if variant in spec.grid_variants:
+                continue
             if variant in spec.large_codec_variants and payload_bytes < NARROW_CODEC_TUNE_MIN_BYTES:
                 continue
             for pieces in TUNE_CODEC_PIECES:
