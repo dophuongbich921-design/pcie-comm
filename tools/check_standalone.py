@@ -41,6 +41,8 @@ REQUIRED = {
     "pcie_comm/comm/_ag_rs/topology.py",
     "pcie_comm/jit/core.py",
     "pcie_comm/jit/comm.py",
+    "pcie_comm/integrations/__init__.py",
+    "pcie_comm/integrations/vllm.py",
     "pcie_comm/csrc/tvm_ffi_utils.h",
     "pcie_comm/csrc/timing.cu",
     *(
