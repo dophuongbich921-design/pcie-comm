@@ -14,14 +14,26 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
+
 try:
-    from .bench_collectives import encoded_piece_counts, time_callable
+    from . import bench_collectives as bench
 except ImportError:
-    from bench_collectives import encoded_piece_counts, time_callable
+    import bench_collectives as bench
 
 from pcie_comm import PcieIpcAllGatherWorkspace, PcieIpcAllReduceWorkspace
 from pcie_comm.comm import IpcVariant, PcieIpcAllGatherVariant
 from pcie_comm.comm.tuning_data import reduction_matches
+
+
+def launch_fields(config):
+    codecs = (
+        bench.AR_CODEC_VARIANTS
+        if isinstance(config.variant, IpcVariant)
+        else bench.AG_CODEC_VARIANTS
+    )
+    if config.variant in codecs:
+        return {"pieces": config.blocks, "grid": config.threads}
+    return {"blocks": config.blocks, "threads": config.threads}
 
 
 def qualify(args, rank):
@@ -29,11 +41,6 @@ def qualify(args, rank):
     size = args.per_rank_mib << 20
     numel = size // 2
     cls = PcieIpcAllReduceWorkspace if ar else PcieIpcAllGatherWorkspace
-    expected = (
-        IpcVariant.LOSSLESS_ISLAND_3BIT
-        if ar
-        else PcieIpcAllGatherVariant.LOSSLESS_ROTATING_RING_3BIT
-    )
     # Use the same constructor, normal tuning candidates and implicit dispatch as an application.
     ws = cls(dist.group.WORLD, numel, dtype=torch.bfloat16, tune_cache=str(args.cache))
     try:
@@ -49,11 +56,7 @@ def qualify(args, rank):
             if ar
             else ws.tuning_envelope(payload_bytes=size)
         )
-        if (
-            cfg is None
-            or envelope is None
-            or not envelope.min_bytes <= size <= envelope.max_bytes
-        ):
+        if cfg is None or envelope is None or not envelope.min_bytes <= size <= envelope.max_bytes:
             raise AssertionError(f"no measured envelope covering {size} bytes")
         if envelope.select(size) != (int(cfg.variant), cfg.blocks, cfg.threads):
             raise AssertionError("public dispatch does not match the measured envelope")
@@ -84,7 +87,7 @@ def qualify(args, rank):
         if not args.tune:
             cases.reverse()
         timings = {
-            name: time_callable(
+            name: bench.time_callable(
                 fn,
                 mode="eager",
                 warmup=4,
@@ -101,12 +104,12 @@ def qualify(args, rank):
             "public_tune_mode": "default",
             "tuned_this_run": args.tune,
             "order": list(timings),
+            "expected_variant": args.expect_variant.name,
             "variant": cfg.variant.name,
             "id": int(cfg.variant),
-            "pieces": cfg.blocks,
-            "grid": cfg.threads,
+            **launch_fields(cfg),
             "us": timings,
-            "modes": encoded_piece_counts(args.op, ws, cfg, x.device),
+            "modes": bench.encoded_piece_counts(args.op, ws, cfg, x.device),
             "valid": True,
             "matches_envelope": True,
         }
@@ -120,26 +123,48 @@ def qualify(args, rank):
         dist.broadcast_object_list(write_error, src=0)
         if write_error[0] is not None:
             raise OSError(write_error[0])
-        if cfg.variant != expected or timings["pcie"] >= timings["nccl"]:
+        if cfg.variant != args.expect_variant or timings["pcie"] >= timings["nccl"]:
             raise AssertionError(f"eager winner qualification failed: {row}")
     finally:
         ws.destroy()
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--op", choices=("ar", "ag"), required=True)
     parser.add_argument("--per-rank-mib", type=int, default=64)
+    parser.add_argument(
+        "--expect-variant",
+        metavar="NAME",
+        help="require LOSSLESS_PUSH or the default 3-bit winner; never forces dispatch",
+    )
     parser.add_argument(
         "--tune", action="store_true", help="profile the default workspace's candidates"
     )
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.per_rank_mib < 64:
-        parser.error("the 3-bit tuning candidates start at 64 MiB per rank")
+        parser.error("default eager qualification starts at 64 MiB per rank")
     if not args.tune and not args.cache.is_file():
         parser.error("reload requires an existing cache")
+    variants = (
+        (IpcVariant.LOSSLESS_ISLAND_3BIT, IpcVariant.LOSSLESS_PUSH)
+        if args.op == "ar"
+        else (
+            PcieIpcAllGatherVariant.LOSSLESS_ROTATING_RING_3BIT,
+            PcieIpcAllGatherVariant.LOSSLESS_PUSH,
+        )
+    )
+    names = {variant.name: variant for variant in variants}
+    if args.expect_variant is not None and args.expect_variant not in names:
+        parser.error(f"--expect-variant for {args.op} must be one of {', '.join(names)}")
+    args.expect_variant = names[args.expect_variant] if args.expect_variant else variants[0]
+    return args
+
+
+def main():
+    args = parse_args()
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)
     error = AssertionError("CUDA graph operation during eager qualification")

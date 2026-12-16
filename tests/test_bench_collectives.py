@@ -6,6 +6,44 @@ import pytest
 import torch
 
 from benchmarks import bench_collectives as bench
+from benchmarks import check_tp8_eager_selection as selection
+from pcie_comm.comm import IpcVariant, PcieIpcAllGatherVariant
+
+
+@pytest.mark.parametrize(
+    "op,legacy,push",
+    [
+        ("ar", IpcVariant.LOSSLESS_ISLAND_3BIT, IpcVariant.LOSSLESS_PUSH),
+        (
+            "ag",
+            PcieIpcAllGatherVariant.LOSSLESS_ROTATING_RING_3BIT,
+            PcieIpcAllGatherVariant.LOSSLESS_PUSH,
+        ),
+    ],
+)
+def test_eager_check_requires_an_exact_winner(op, legacy, push):
+    command = ["--op", op, "--cache", "cache.json", "--output", "report.json", "--tune"]
+    assert selection.parse_args(command).expect_variant is legacy
+    assert (
+        selection.parse_args([*command, "--expect-variant", legacy.name]).expect_variant is legacy
+    )
+    args = selection.parse_args([*command, "--expect-variant", "LOSSLESS_PUSH"])
+    assert args.expect_variant is push
+    assert selection.launch_fields(SimpleNamespace(variant=push, blocks=8, threads=512)) == {
+        "blocks": 8,
+        "threads": 512,
+    }
+    assert selection.launch_fields(SimpleNamespace(variant=legacy, blocks=2, threads=128)) == {
+        "pieces": 2,
+        "grid": 128,
+    }
+    with pytest.raises(SystemExit):
+        selection.parse_args([*command, "--expect-variant", "any"])
+    other = "ag" if op == "ar" else "ar"
+    with pytest.raises(SystemExit):
+        selection.parse_args([*command, "--op", other, "--expect-variant", legacy.name])
+    with pytest.raises(SystemExit):
+        selection.parse_args([*command, "--per-rank-mib", "32"])
 
 
 def test_eager_time_includes_dispatch_and_stream_completion_only(monkeypatch):
@@ -148,9 +186,6 @@ def test_pooled_input_has_five_outliers_per_block_and_rank_identity(monkeypatch)
 
 
 def test_public_mode_counts_use_the_final_codec_schedule(monkeypatch):
-    from pcie_comm.comm.pcie_ipc_ag_policy import PcieIpcAllGatherVariant
-    from pcie_comm.comm.pcie_ipc_policy import IpcVariant
-
     calls = []
 
     def counts(*, pieces):
@@ -171,4 +206,10 @@ def test_public_mode_counts_use_the_final_codec_schedule(monkeypatch):
         }
     cfg = SimpleNamespace(variant=PcieIpcAllGatherVariant.RECURSIVE_DOUBLING, blocks=2)
     assert bench.encoded_piece_counts("ag", ws, cfg, "cpu") is None
+    for op, variant in (
+        ("ag", PcieIpcAllGatherVariant.LOSSLESS_PUSH),
+        ("ar", IpcVariant.LOSSLESS_PUSH),
+    ):
+        cfg = SimpleNamespace(variant=variant, blocks=32)
+        assert bench.encoded_piece_counts(op, ws, cfg, "cpu") is None
     assert calls == [4, 4]

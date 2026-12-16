@@ -19,7 +19,7 @@ def reference(parts, variant):
 
     if len(parts) == 4 or variant == IpcVariant.FLAT_STAGED:
         return sequential(parts)
-    if variant == IpcVariant.UNSTAGED:
+    if variant in (IpcVariant.UNSTAGED, IpcVariant.LOSSLESS_PUSH):
         return sequential(parts[:4]) + sequential(parts[4:])
     a, b, c, d, e, f, g, h = parts
     return ((a + b) + (c + d)) + ((e + f) + (g + h))
@@ -48,21 +48,31 @@ def main():
         (0, 32792, 8),
     ]
     if world == 8:
-        cases.append((3, 32792, 4))
+        cases.extend([(0, 524288, 16), (3, 32792, 4), (0, 524296, 8)])
+    else:
+        cases.extend([(1, 524288, 16), (1, 524296, 8)])
 
     for dtype in (torch.bfloat16, torch.float16):
+        schedules = cases.copy()
+        if dtype == torch.bfloat16:
+            schedules.extend([(13, 1048584, 1), (2, 32792, 8), (13, 524288, 12)])
+            if world == 8:
+                schedules.append((13, 2097152, 4))
         with PcieIpcAllReduceWorkspace(
             dist.group.WORLD,
-            max(size for _, size, _ in cases),
+            max(size for _, size, _ in schedules),
             dtype=dtype,
             max_blocks=16,
             enable_pipeline=False,
-            enable_codec=False,
+            enable_codec=dtype == torch.bfloat16,
         ) as ws:
             launches = []
-            for variant, size, blocks in cases:
+            for variant, size, blocks in schedules:
+                if variant == IpcVariant.LOSSLESS_PUSH and world == 8 and not ws.ordered_4plus4:
+                    continue
                 x = torch.empty(size, dtype=dtype, device="cuda")
-                config = IpcLaunchConfig(blocks, 128, IpcVariant(variant))
+                threads = 1024 if variant == IpcVariant.LOSSLESS_PUSH and blocks == 4 else 128
+                config = IpcLaunchConfig(blocks, threads, IpcVariant(variant))
                 launches.append((x, torch.empty_like(x), config))
 
             def enqueue():
@@ -79,9 +89,13 @@ def main():
                     for peer in range(world):
                         raw = (bits * 17 + peer * 8191 + epoch * 103 + case) & 65535
                         value = raw.to(torch.int16).view(dtype)
-                        value[::8] = 0.0
-                        value[1::8] = -0.0
-                        value[2::8] = (-1.0) ** peer
+                        if config.variant == IpcVariant.LOSSLESS_PUSH and epoch % 2:
+                            value = ((raw % 255 - 127) / 64.0 + 0.0078125).to(dtype)
+                            value[::4096] = -0.0
+                        else:
+                            value[::8] = 0.0
+                            value[1::8] = -0.0
+                            value[2::8] = (-1.0) ** peer
                         parts.append(value)
                     x.copy_(parts[rank])
                     out.fill_(float("nan"))
@@ -100,7 +114,7 @@ def main():
                 for (_, out, config), ref in zip(launches, expected):
                     assert torch.equal(torch.isnan(out), torch.isnan(ref)), (rank, epoch, config)
                     mask = ~torch.isnan(ref)
-                    if config.variant == IpcVariant.STAGED_RING or (
+                    if config.variant in (IpcVariant.STAGED_RING, IpcVariant.LOSSLESS_PUSH) or (
                         world == 8 and config.variant == IpcVariant.STAGED
                     ):
                         got_bits = out.view(torch.int16)[mask]
@@ -112,7 +126,7 @@ def main():
                         assert torch.signbit(out[::8]).all().item(), (rank, epoch, config)
             graph.reset()
             if rank == 0:
-                print(f"TP{world} {dtype}: {17 * len(cases)} checks per rank passed", flush=True)
+                print(f"TP{world} {dtype}: {17 * len(launches)} checks per rank passed", flush=True)
     dist.destroy_process_group()
 
 
